@@ -304,6 +304,19 @@ pub fn guard(sys: &System, item: &Item, ex: &Exclusions) -> Result<()> {
 }
 
 pub fn discover(ex: &Exclusions) -> Result<Inventory> {
+    discover_with_progress(ex, |_, _| {})
+}
+
+// Count nodes and LXC entries, including those skipped. Compose services are
+// discovered inside each LXC and cannot be counted before discovery.
+pub fn discover_with_progress(
+    ex: &Exclusions,
+    mut progress: impl FnMut(Option<(usize, usize)>, String),
+) -> Result<Inventory> {
+    progress(
+        None,
+        tr("Checking cluster status…", "Verifica stato cluster…").into(),
+    );
     let c = current()?;
     let sys = System {
         local: c.local,
@@ -311,6 +324,10 @@ pub fn discover(ex: &Exclusions) -> Result<Inventory> {
     };
     let mut items = Vec::new();
     let mut guests = BTreeMap::new();
+    progress(
+        None,
+        tr("Reading LXC inventory…", "Lettura inventario LXC…").into(),
+    );
     for line in pve("/cluster/resources", CTS)?.lines() {
         let v = line.split('\t').collect::<Vec<_>>();
         ensure!(
@@ -325,7 +342,11 @@ pub fn discover(ex: &Exclusions) -> Result<Inventory> {
             tr("Duplicate LXC ID", "ID LXC duplicato")
         );
     }
+    let total = c.nodes.len() + guests.len();
+    let mut completed = 0;
     for (node, online) in &c.nodes {
+        progress(Some((completed, total)), lf!("Node {node}", "Nodo {node}"));
+        completed += 1;
         let host = Item {
             node: node.clone(),
             ct: None,
@@ -336,6 +357,11 @@ pub fn discover(ex: &Exclusions) -> Result<Inventory> {
         let skip = !online || host.excluded(ex);
         items.push(host);
         for (&id, v) in guests.iter().filter(|(_, v)| &v[0] == node) {
+            progress(
+                Some((completed, total)),
+                lf!("LXC {id} · {}", "LXC {id} · {}", v[2]),
+            );
+            completed += 1;
             let mut item = Item {
                 node: node.clone(),
                 ct: Some(id),
@@ -408,6 +434,10 @@ pub fn discover(ex: &Exclusions) -> Result<Inventory> {
             items.extend(services);
         }
     }
+    progress(
+        Some((completed, total)),
+        tr("Inventory ready", "Inventario pronto").into(),
+    );
     Ok(Inventory {
         sys,
         status: c.status,

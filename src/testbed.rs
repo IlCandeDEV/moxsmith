@@ -115,6 +115,22 @@ impl Fixture {
 }
 
 #[test]
+fn discovery_reports_real_node_and_lxc_progress() {
+    LAB.with(|l| l.replace(Some(Fixture::default())));
+    let mut counts = Vec::new();
+    let inv = inventory::discover_with_progress(&Exclusions::new(), |count, _| {
+        if let Some(count) = count {
+            counts.push(count);
+        }
+    })
+    .unwrap();
+    // One node, two LXC entries (one stopped), one discovered Compose service.
+    assert_eq!(inv.items.len(), 4);
+    assert_eq!(counts, [(0, 3), (1, 3), (2, 3), (3, 3)]);
+    assert!(writes().is_empty());
+}
+
+#[test]
 fn discovery_and_dry_run_never_apply() {
     let inv = start();
     assert_eq!(inv.items.len(), 4);

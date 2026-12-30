@@ -8,6 +8,7 @@ use crate::{
     system::{clean, local},
 };
 use anyhow::{Context, Result, bail, ensure};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -208,18 +209,137 @@ pub fn status(id: u64) -> Result<String> {
     }
     Ok(text)
 }
+// Read only the structured job event prefix, never words inside an error or
+// a package/service description. Older English and Italian logs still work.
+fn event_body(line: &str) -> &str {
+    line.split_once("  ")
+        .filter(|(timestamp, _)| timestamp.parse::<u64>().is_ok())
+        .map_or(line, |(_, body)| body)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Outcome {
+    #[default]
+    Running,
+    Done,
+    Stopped,
+}
+
+fn outcome(text: &str) -> Outcome {
+    match text.lines().last().map(event_body) {
+        Some(s) if s.starts_with("DONE · ") || s.starts_with("FINE · ") => Outcome::Done,
+        Some(s) if s.starts_with("STOP · ") => Outcome::Stopped,
+        _ => Outcome::Running,
+    }
+}
+
 pub fn finished(text: &str) -> bool {
-    text.lines().last().is_some_and(|s| {
-        s.contains("  DONE ·")
-            || s.contains("  FINE ·")
-            || s.contains("  STOP ·")
-            || s.starts_with("STOP ·")
-    })
+    outcome(text) != Outcome::Running
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResourceStatus {
+    Running,
+    Verified,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub total: usize,
+    pub verified: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub active: Option<String>,
+    pub outcome: Outcome,
+}
+
+pub fn progress(text: &str) -> Progress {
+    let mut result = Progress {
+        outcome: outcome(text),
+        ..Progress::default()
+    };
+    let mut resources = BTreeMap::new();
+    for body in text.lines().map(event_body) {
+        if body.starts_with("PLAN · ") || body.starts_with("PIANO · ") {
+            result.total += 1;
+            continue;
+        }
+        let mut fields = body.splitn(3, " · ");
+        let Some((index, total)) = fields.next().and_then(|s| s.split_once('/')) else {
+            continue;
+        };
+        let (Ok(index), Ok(total)) = (index.parse::<usize>(), total.parse::<usize>()) else {
+            continue;
+        };
+        if index == 0 || index > total || (result.total != 0 && result.total != total) {
+            continue;
+        }
+        let (Some(key), Some(status)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let state = match status {
+            "RUNNING" | "IN CORSO" => ResourceStatus::Running,
+            "SKIPPED" | "SALTATO" => ResourceStatus::Skipped,
+            s if s.starts_with("OK · ") => ResourceStatus::Verified,
+            s if s.starts_with("ERROR · ") || s.starts_with("ERRORE · ") => {
+                ResourceStatus::Failed
+            }
+            _ => continue,
+        };
+        result.total = total;
+        resources.insert(index, (key, state));
+    }
+    for (key, state) in resources.values() {
+        match state {
+            ResourceStatus::Running if result.outcome == Outcome::Running => {
+                result.active = Some((*key).to_owned());
+            }
+            ResourceStatus::Running => {}
+            ResourceStatus::Verified => result.verified += 1,
+            ResourceStatus::Failed => result.failed += 1,
+            ResourceStatus::Skipped => result.skipped += 1,
+        }
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn progress_counts_only_verified_resources() {
+        let mut log =
+            String::from("12  CONFIRMED\n12  PLAN · first\n12  PIANO · second\n12  PLAN · third\n");
+        assert_eq!(progress(&log).total, 3);
+        assert_eq!(progress(&log).verified, 0);
+        log.push_str("13  1/3 · first · RUNNING\n14  1/3 · first · OK · Verified\n15  2/3 · second · IN CORSO\n");
+        let p = progress(&log);
+        assert_eq!(p.verified, 1);
+        assert_eq!(p.active.as_deref(), Some("second"));
+        log.push_str(
+            "16  2/3 · second · ERRORE · health\n16  3/3 · third · SALTATO\n16  STOP · health\n",
+        );
+        assert_eq!(
+            progress(&log),
+            Progress {
+                total: 3,
+                verified: 1,
+                failed: 1,
+                skipped: 1,
+                active: None,
+                outcome: Outcome::Stopped,
+            }
+        );
+        assert!(!finished("12  PLAN · text  DONE · not an outcome"));
+        assert_eq!(
+            progress("12  PLAN · first\nSTOP · job missing\n").outcome,
+            Outcome::Stopped
+        );
+        assert_eq!(progress("12  PLAN · first\n12  1/1 · first · RUNNING\n13  1/1 · first · OK · Verified\n14  DONE · checks completed\n").verified, 1);
+    }
+
     #[test]
     fn stop_on_error() {
         let mut started = Vec::new();

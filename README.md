@@ -28,20 +28,21 @@ No agents on other nodes or guests. Press **G** for language settings. For requi
 
 ## Preview
 
-![Moxsmith inventory in demo mode](docs/screenshots/inventory-v0.3.0.png)
+![Moxsmith inventory in demo mode](docs/screenshots/inventory-v0.4.0.png)
 
 *Cluster inventory and resource selection · Demo*
 
-![Moxsmith update review in demo mode](docs/screenshots/review-v0.3.0.png)
+![Moxsmith job progress in demo mode](docs/screenshots/progress-v0.4.0.png)
 
-*Update plan before confirmation · Demo*
+*Live resource-level progress and status · Demo*
 
 ## Features
 
 - Discover Proxmox nodes, LXC guests and running Docker Compose services.
 - Update Debian, Ubuntu and Alpine guests using their native package manager.
 - Select resources individually, exclude services and review changes before execution.
-- Stop on anomalies and keep local maintenance logs.
+- Follow resource-level progress, with color-coded keyboard shortcuts and maintenance logs.
+- Stop on anomalies and review failed or skipped resources.
 - Check for new Moxsmith releases at startup.
 - English and Italian interface, with a saved language preference.
 

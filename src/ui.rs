@@ -10,21 +10,63 @@ use anyhow::{Result, ensure};
 use crossterm::event::{self, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     DefaultTerminal, Frame,
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Span},
     widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
-use std::{io::IsTerminal, time::Duration};
+use std::{io::IsTerminal, sync::mpsc, thread, time::Duration};
 
 const BLUE: Color = Color::Cyan;
 const LOW: Color = Color::DarkGray;
-fn title(f: &mut Frame, label: &str, demo: bool) -> (ratatui::layout::Rect, ratatui::layout::Rect) {
+// Keycaps have semantic colors; the label is always visible without color.
+type Hint = (&'static str, &'static str, Color);
+const ACTION: Color = Color::Green;
+const CAUTION: Color = Color::Yellow;
+const EXIT: Color = Color::Red;
+const SETTINGS: Color = Color::Magenta;
+
+fn hint_lines(hints: &[Hint], width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut line = Line::default();
+    for &(key, label, color) in hints {
+        let cap = Span::styled(
+            format!(" {key} "),
+            Style::new().fg(Color::Black).bg(color).bold(),
+        );
+        let text = Span::raw(format!(" {label}"));
+        let size = cap.width() + text.width();
+        if !line.spans.is_empty() && line.width() + 2 + size > usize::from(width) {
+            lines.push(line);
+            line = Line::default();
+        }
+        if !line.spans.is_empty() {
+            line.spans.push(Span::raw("  "));
+        }
+        line.spans.extend([cap, text]);
+    }
+    if !line.spans.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn back_hints() -> [Hint; 2] {
+    [
+        ("Esc", tr("Back", "Indietro"), BLUE),
+        ("Q", tr("Quit", "Esci"), EXIT),
+    ]
+}
+
+fn title(f: &mut Frame, label: &str, demo: bool, footer_lines: usize) -> (Rect, Rect) {
+    // Preserve at least one resource row on short console windows.
+    let footer_height =
+        (footer_lines.min(u16::MAX as usize) as u16).min(f.area().height.saturating_sub(6));
     let [header, sub, content, foot] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(2),
-        Constraint::Min(2),
-        Constraint::Length(3),
+        Constraint::Min(1),
+        Constraint::Length(footer_height),
     ])
     .margin(1)
     .areas(f.area());
@@ -32,21 +74,135 @@ fn title(f: &mut Frame, label: &str, demo: bool) -> (ratatui::layout::Rect, rata
     f.render_widget(
         Line::from(vec![
             " MOXSMITH ".black().on_cyan().bold(),
-            "  ".into(),
+            format!(" v{}  ", env!("CARGO_PKG_VERSION")).fg(LOW),
             tag.black().on_yellow().bold(),
         ]),
         header,
     );
-    f.render_widget(Paragraph::new(label).fg(BLUE), sub);
+    f.render_widget(Paragraph::new(label).fg(BLUE).bold(), sub);
     (content, foot)
 }
 
-fn message(t: &mut DefaultTerminal, demo: bool, heading: &str, detail: &str) -> Result<()> {
-    t.draw(|f| {
-        let (body, _) = title(f, heading, demo);
-        f.render_widget(Paragraph::new(detail).wrap(Wrap { trim: false }), body);
-    })?;
-    Ok(())
+#[derive(Clone, Debug)]
+struct Activity {
+    detail: String,
+    counts: Option<(usize, usize)>,
+}
+
+impl Activity {
+    fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            counts: None,
+        }
+    }
+
+    fn counted(detail: impl Into<String>, completed: usize, total: usize) -> Self {
+        Self {
+            detail: detail.into(),
+            counts: Some((completed, total)),
+        }
+    }
+}
+
+// A known total yields a real completion fraction. Otherwise the cyan
+// segment moves along the track: it does not pretend to be a percentage.
+fn meter(area: Rect, counts: Option<(usize, usize)>, tick: usize, color: Color) -> Line<'static> {
+    let width = usize::from(area.width.min(64));
+    let (begin, filled) = match counts {
+        Some((completed, total)) if total > 0 => (
+            0,
+            (completed.min(total) as u128 * width as u128 / total as u128) as usize,
+        ),
+        Some(_) => (0, 0),
+        None => {
+            let filled = width.min(8);
+            let span = width - filled;
+            let position = tick % (span.saturating_mul(2).max(1));
+            (
+                position.min(span.saturating_mul(2).saturating_sub(position)),
+                filled,
+            )
+        }
+    };
+    Line::from(vec![
+        "░".repeat(begin).fg(LOW),
+        "█".repeat(filled).fg(color),
+        "░".repeat(width - begin - filled).fg(LOW),
+    ])
+}
+
+fn count_label(completed: usize, total: usize) -> String {
+    let percentage = if total == 0 {
+        0
+    } else {
+        completed.min(total) as u128 * 100 / total as u128
+    };
+    format!("{completed}/{total} · {percentage}%")
+}
+
+fn render_activity(f: &mut Frame, demo: bool, heading: &str, activity: &Activity, tick: usize) {
+    let (body, _) = title(f, heading, demo, 0);
+    let status = activity.counts.map_or_else(
+        || tr("Working…", "In corso…").to_owned(),
+        |(completed, total)| lf!("{} checked", "{} verificate", count_label(completed, total)),
+    );
+    let spinner = ["◐", "◓", "◑", "◒"][tick % 4];
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(format!("{spinner} "), Style::new().fg(BLUE)),
+            Span::raw(activity.detail.as_str()).bold(),
+        ]),
+        Line::default(),
+        meter(body, activity.counts, tick, BLUE),
+        Line::from(status).fg(BLUE),
+    ];
+    f.render_widget(Paragraph::new(lines), body);
+}
+
+// Only the main thread touches the terminal. The worker performs the same
+// checks as before and is joined before review/confirmation can be shown.
+fn busy<T: Send>(
+    t: &mut DefaultTerminal,
+    demo: bool,
+    heading: &str,
+    initial: Activity,
+    work: impl FnOnce(mpsc::Sender<Activity>) -> Result<T> + Send,
+) -> Result<T> {
+    let mut activity = initial;
+    let language = locale::current();
+    t.draw(|f| render_activity(f, demo, heading, &activity, 0))?;
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::channel();
+        let worker = scope.spawn(move || {
+            locale::set(language);
+            work(send)
+        });
+        let mut tick = 0usize;
+        loop {
+            match receive.recv_timeout(Duration::from_millis(100)) {
+                Ok(next) => activity = next,
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            tick = tick.wrapping_add(1);
+            t.draw(|f| render_activity(f, demo, heading, &activity, tick))?;
+            // Ignore buffered input during checks; it must not trigger later actions.
+            while event::poll(Duration::ZERO)? {
+                event::read()?;
+            }
+        }
+        let result = worker.join().map_err(|_| {
+            anyhow::anyhow!(tr(
+                "Background check failed",
+                "Verifica in background fallita"
+            ))
+        })?;
+        while event::poll(Duration::ZERO)? {
+            event::read()?;
+        }
+        result
+    })
 }
 
 fn read_key() -> Result<KeyCode> {
@@ -61,7 +217,10 @@ fn read_key() -> Result<KeyCode> {
             if k.kind == KeyEventKind::Repeat && !matches!(k.code, KeyCode::Up | KeyCode::Down) {
                 continue;
             }
-            return Ok(k.code);
+            return Ok(match k.code {
+                KeyCode::Char(c) if c.is_ascii_uppercase() => KeyCode::Char(c.to_ascii_lowercase()),
+                code => code,
+            });
         } else {
             return Ok(KeyCode::Null);
         }
@@ -78,7 +237,7 @@ struct Picker {
 }
 
 impl Picker {
-    fn new(demo: bool) -> Result<Self> {
+    fn new(demo: bool, mut progress: impl FnMut(Option<(usize, usize)>, String)) -> Result<Self> {
         let ex = if demo {
             Exclusions::from(["ct/502".into()])
         } else {
@@ -87,7 +246,7 @@ impl Picker {
         let inv = if demo {
             engine::demo()
         } else {
-            inventory::discover(&ex)?
+            inventory::discover_with_progress(&ex, &mut progress)?
         };
         ensure!(!inv.items.is_empty(), tr("No resources", "Nessuna risorsa"));
         Ok(Self {
@@ -100,7 +259,26 @@ impl Picker {
         })
     }
     fn render(&mut self, f: &mut Frame) {
-        let (area, footer) = title(f, &self.inv.status, self.demo);
+        let mut hints = hint_lines(
+            &[
+                ("↑↓", tr("Move", "Muovi"), BLUE),
+                (tr("Space", "Spazio"), tr("Select", "Seleziona"), ACTION),
+                ("A", tr("All", "Tutti"), ACTION),
+                ("D", "Docker", ACTION),
+                ("X", tr("Toggle exclusion", "Escludi/riattiva"), CAUTION),
+                ("G", tr("Settings", "Impostazioni"), SETTINGS),
+                ("P", "Dry-run", BLUE),
+                (
+                    tr("Enter", "Invio"),
+                    tr("Refresh & review", "Indici+riepilogo"),
+                    ACTION,
+                ),
+                ("R", tr("Reload", "Rileggi"), BLUE),
+                ("Q", tr("Quit", "Esci"), EXIT),
+            ],
+            f.area().width.saturating_sub(2),
+        );
+        let (area, footer) = title(f, &self.inv.status, self.demo, hints.len() + 1);
         let width = area.width as usize;
         let compact = width < 59;
         let rows: Vec<ListItem> = self
@@ -115,7 +293,7 @@ impl Picker {
                 let (mark, color, state) = if excluded {
                     ("[-]", Color::Yellow, tr("Excluded", "Escluso"))
                 } else if item.problem.is_some() {
-                    ("[!]", Color::Yellow, tr("Blocked", "Bloccato"))
+                    ("[!]", Color::Red, tr("Blocked", "Bloccato"))
                 } else if on {
                     ("[x]", Color::Green, tr("Selected", "Selezionato"))
                 } else {
@@ -170,23 +348,10 @@ impl Picker {
         } else {
             self.notice.clone()
         };
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::from(info).fg(Color::Yellow),
-                tr(
-                    "↑↓ Move  Space Select  A All  D Docker  X Exclude/enable",
-                    "↑↓ Muovi  Spazio Seleziona  A Tutti  D Docker  X Escludi/riattiva",
-                )
-                .into(),
-                tr(
-                    "G Settings  P Dry-run  Enter Refresh & review  R Reload  Q Quit",
-                    "G Impostazioni  P Dry-run  Invio Indici+riepilogo  R Rileggi  Q Esci",
-                )
-                .into(),
-            ]),
-            footer,
-        )
+        hints.insert(0, Line::from(info).fg(Color::Yellow));
+        f.render_widget(Paragraph::new(hints), footer);
     }
+
     fn select(&mut self, docker: bool) {
         let all: Selection = self
             .inv
@@ -241,59 +406,139 @@ impl Picker {
     }
 }
 
+fn load_picker(t: &mut DefaultTerminal, demo: bool) -> Result<Picker> {
+    busy(
+        t,
+        demo,
+        tr("Inventory", "Inventario"),
+        Activity::new(tr(
+            "Discovering nodes, LXC and Compose services…",
+            "Rilevamento nodi, LXC e servizi Compose…",
+        )),
+        |send| {
+            Picker::new(demo, |counts, detail| {
+                let _ = send.send(Activity { detail, counts });
+            })
+        },
+    )
+}
+
+fn render_job_progress(f: &mut Frame, area: Rect, progress: &jobs::Progress) {
+    let color = match progress.outcome {
+        jobs::Outcome::Running if progress.failed > 0 => EXIT,
+        jobs::Outcome::Running => BLUE,
+        jobs::Outcome::Done => ACTION,
+        jobs::Outcome::Stopped => EXIT,
+    };
+    let detail = match &progress.active {
+        Some(key) => lf!("Running · {key}", "In corso · {key}"),
+        None if progress.outcome == jobs::Outcome::Running && progress.failed > 0 => {
+            tr("Stopping after failure…", "Interruzione dopo errore…").into()
+        }
+        None if progress.outcome == jobs::Outcome::Running
+            && progress.total > 0
+            && progress.verified == progress.total =>
+        {
+            tr("Finalizing job…", "Finalizzazione job…").into()
+        }
+        None if progress.outcome == jobs::Outcome::Running && progress.verified > 0 => {
+            tr("Waiting for next resource…", "Attesa prossima risorsa…").into()
+        }
+        None if progress.outcome == jobs::Outcome::Running => {
+            tr("Preparing job…", "Preparazione job…").into()
+        }
+        None if progress.outcome == jobs::Outcome::Done => {
+            tr("Checks completed", "Verifiche completate").into()
+        }
+        None => tr("Stopped · check log", "Interrotto · controllare il log").into(),
+    };
+    let summary = lf!(
+        "{} OK · {} failed · {} skipped",
+        "{} OK · {} errori · {} saltate",
+        count_label(progress.verified, progress.total),
+        progress.failed,
+        progress.skipped
+    );
+    let lines = vec![
+        Line::from(detail).fg(color).bold(),
+        meter(area, Some((progress.verified, progress.total)), 0, color),
+        Line::from(summary).fg(color),
+    ];
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_display(
+    f: &mut Frame,
+    demo: bool,
+    heading: &str,
+    lines: &[String],
+    hints: &[Hint],
+    offset: &mut u16,
+    progress: Option<&jobs::Progress>,
+) {
+    let mut keys = Vec::new();
+    if !hints.is_empty() {
+        keys.push(("↑↓", tr("Scroll", "Scorri"), BLUE));
+        keys.extend_from_slice(hints);
+    }
+    let mut footer = hint_lines(&keys, f.area().width.saturating_sub(2));
+    let (mut body, foot) = title(
+        f,
+        heading,
+        demo,
+        footer.len() + usize::from(!hints.is_empty()),
+    );
+    if let Some(progress) = progress {
+        let [panel, log] =
+            Layout::vertical([Constraint::Length(4), Constraint::Min(1)]).areas(body);
+        render_job_progress(f, panel, progress);
+        body = log;
+    }
+    let lines: Vec<Line> = lines
+        .iter()
+        .map(|s| {
+            let color = if s.contains("STOP") || s.contains("ERRORE") || s.contains("ERROR") {
+                EXIT
+            } else if s.contains("SALTATO")
+                || s.contains("SKIPPED")
+                || s.contains("Invariato")
+                || s.contains("Unchanged")
+            {
+                CAUTION
+            } else if s.contains("FINE") || s.contains("DONE") || s.contains("· OK") {
+                ACTION
+            } else if s.contains("· RUNNING") || s.contains("· IN CORSO") {
+                BLUE
+            } else {
+                Color::Reset
+            };
+            Line::from(s.as_str()).fg(color)
+        })
+        .collect();
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let max = p
+        .line_count(body.width)
+        .saturating_sub(body.height.into())
+        .min(u16::MAX as usize) as u16;
+    *offset = (*offset).min(max);
+    f.render_widget(p.scroll((*offset, 0)), body);
+    if max > 0 && !hints.is_empty() {
+        footer
+            .push(Line::from(format!("{}/{}", u32::from(*offset) + 1, u32::from(max) + 1)).fg(LOW));
+    }
+    f.render_widget(Paragraph::new(footer), foot);
+}
+
 fn display(
     t: &mut DefaultTerminal,
     demo: bool,
     heading: &str,
     lines: &[String],
-    footer: &str,
+    hints: &[Hint],
     offset: &mut u16,
+    progress: Option<&jobs::Progress>,
 ) -> Result<()> {
-    t.draw(|f| {
-        let (body, foot) = title(f, heading, demo);
-        let lines: Vec<Line> = lines
-            .iter()
-            .map(|s| {
-                let color = if s.contains("STOP") || s.contains("ERRORE") || s.contains("ERROR") {
-                    Color::Red
-                } else if s.contains("SALTATO")
-                    || s.contains("SKIPPED")
-                    || s.contains("Invariato")
-                    || s.contains("Unchanged")
-                {
-                    Color::Yellow
-                } else if s.contains("FINE") || s.contains("DONE") || s.contains("· OK") {
-                    Color::Green
-                } else {
-                    Color::Reset
-                };
-                Line::from(s.as_str()).fg(color)
-            })
-            .collect();
-        let p = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let max = p
-            .line_count(body.width)
-            .saturating_sub(body.height.into())
-            .min(u16::MAX as usize) as u16;
-        *offset = (*offset).min(max);
-        f.render_widget(p.scroll((*offset, 0)), body);
-        let hint = if max > 0 {
-            lf!(
-                "↑↓ Scroll · {}/{}   ",
-                "↑↓ Scorri · {}/{}   ",
-                *offset + 1,
-                max + 1
-            )
-        } else {
-            String::new()
-        };
-        f.render_widget(
-            Paragraph::new(format!("{hint}{footer}"))
-                .fg(BLUE)
-                .wrap(Wrap { trim: true }),
-            foot,
-        );
-    })?;
+    t.draw(|f| render_display(f, demo, heading, lines, hints, offset, progress))?;
     Ok(())
 }
 
@@ -314,7 +559,8 @@ fn follow(t: &mut DefaultTerminal, id: u64) -> Result<()> {
     let mut tail = true;
     loop {
         let log = jobs::status(id)?;
-        let done = jobs::finished(&log);
+        let progress = jobs::progress(&log);
+        let done = progress.outcome != jobs::Outcome::Running;
         let lines = log.lines().map(String::from).collect::<Vec<_>>();
         if tail {
             off = u16::MAX
@@ -331,11 +577,20 @@ fn follow(t: &mut DefaultTerminal, id: u64) -> Result<()> {
                 }
             ),
             &lines,
-            tr(
-                "Q Close view · job continues · moxsmith --status",
-                "Q Chiudi vista · il job continua · moxsmith --status",
-            ),
+            &[(
+                "Q",
+                if done {
+                    tr("Close", "Chiudi")
+                } else {
+                    tr(
+                        "Close view (job continues)",
+                        "Chiudi vista (il job continua)",
+                    )
+                },
+                EXIT,
+            )],
             &mut off,
+            Some(&progress),
         )?;
         if event::poll(Duration::from_millis(800))? {
             let k = read_key()?;
@@ -366,17 +621,20 @@ fn review(t: &mut DefaultTerminal, demo: bool, steps: &[Step], dry: bool) -> Res
     }
     loop {
         let prompt = if !can_apply {
-            tr("Esc Back · Q Quit", "Esc Indietro · Q Esci")
+            back_hints().to_vec()
         } else if demo {
-            tr(
-                "S Simulate · E Test failure · Esc Back",
-                "S Simula · E Prova errore · Esc Indietro",
-            )
+            vec![
+                ("S", tr("Simulate", "Simula"), ACTION),
+                ("E", tr("Test failure", "Prova errore"), CAUTION),
+                ("Esc", tr("Back", "Indietro"), BLUE),
+                ("Q", tr("Quit", "Esci"), EXIT),
+            ]
         } else {
-            tr(
-                "S Confirm and run · Esc Back · Q Quit",
-                "S Conferma ed esegui · Esc Indietro · Q Esci",
-            )
+            vec![
+                ("S", tr("Confirm and run", "Conferma ed esegui"), ACTION),
+                ("Esc", tr("Back", "Indietro"), BLUE),
+                ("Q", tr("Quit", "Esci"), EXIT),
+            ]
         };
         display(
             t,
@@ -386,8 +644,9 @@ fn review(t: &mut DefaultTerminal, demo: bool, steps: &[Step], dry: bool) -> Res
                 "{heading} · {total} modifiche"
             ),
             &lines,
-            prompt,
+            &prompt,
             &mut off,
+            None,
         )?;
         let k = read_key()?;
         match k {
@@ -399,49 +658,82 @@ fn review(t: &mut DefaultTerminal, demo: bool, steps: &[Step], dry: bool) -> Res
             }
             KeyCode::Char('s' | 'S' | 'e' | 'E') if can_apply && demo => {
                 let fail = matches!(k, KeyCode::Char('e' | 'E'));
-                lines = steps
-                    .iter()
-                    .filter(|s| s.changed)
-                    .enumerate()
-                    .map(|(i, s)| {
-                        format!(
-                            "{} · {}",
-                            s.key,
-                            if !fail {
-                                tr("OK · check passed", "OK · verifica superata")
-                            } else if i == 0 {
-                                tr("ERROR · health check", "ERRORE · healthcheck")
-                            } else {
-                                tr("SKIPPED", "SALTATO")
-                            }
-                        )
-                    })
-                    .collect();
-                lines.push(
-                    tr(
-                        "Simulation complete. No changes made.",
-                        "Simulazione conclusa. Nessuna modifica.",
-                    )
-                    .into(),
-                );
-                off = 0;
-                loop {
-                    display(
-                        t,
-                        true,
-                        tr("Simulated result", "Esito simulato"),
-                        &lines,
-                        tr("Esc Back · Q Quit", "Esc Indietro · Q Esci"),
-                        &mut off,
-                    )?;
-                    match read_key()? {
-                        KeyCode::Esc => return Ok(false),
-                        KeyCode::Char('q') => return Ok(true),
-                        k => scroll(k, &mut off),
-                    }
-                }
+                return simulate(t, steps, fail);
             }
+
             _ => scroll(k, &mut off),
+        }
+    }
+}
+
+// Demo exercises the same progress view, without touching any cluster.
+fn simulate(t: &mut DefaultTerminal, steps: &[Step], fail: bool) -> Result<bool> {
+    let changed = steps.iter().filter(|s| s.changed).collect::<Vec<_>>();
+    let total = changed.len();
+    let mut log = changed
+        .iter()
+        .map(|s| lf!("PLAN · {}\n", "PIANO · {}\n", s.line()))
+        .collect::<String>();
+    for (i, step) in changed.iter().enumerate() {
+        let prefix = format!("{}/{} · {}", i + 1, total, step.key);
+        if fail && i > 0 {
+            log.push_str(&lf!("{prefix} · SKIPPED\n", "{prefix} · SALTATO\n"));
+            continue;
+        }
+        log.push_str(&lf!("{prefix} · RUNNING\n", "{prefix} · IN CORSO\n"));
+        let lines = log.lines().map(String::from).collect::<Vec<_>>();
+        let mut off = u16::MAX;
+        display(
+            t,
+            true,
+            tr("Simulating", "Simulazione"),
+            &lines,
+            &[],
+            &mut off,
+            Some(&jobs::progress(&log)),
+        )?;
+        thread::sleep(Duration::from_millis(450));
+        log.push_str(&format!(
+            "{prefix} · {}\n",
+            if fail {
+                tr("ERROR · health check", "ERRORE · healthcheck")
+            } else {
+                tr("OK · check passed", "OK · verifica superata")
+            }
+        ));
+    }
+    log.push_str(if fail {
+        tr(
+            "STOP · simulation stopped\n",
+            "STOP · simulazione interrotta\n",
+        )
+    } else {
+        tr(
+            "DONE · simulation complete\n",
+            "FINE · simulazione conclusa\n",
+        )
+    });
+    let progress = jobs::progress(&log);
+    let mut lines = log.lines().map(String::from).collect::<Vec<_>>();
+    lines.push(tr("No changes made.", "Nessuna modifica.").into());
+    let mut off = u16::MAX;
+    while event::poll(Duration::ZERO)? {
+        event::read()?;
+    }
+    loop {
+        display(
+            t,
+            true,
+            tr("Simulated result", "Esito simulato"),
+            &lines,
+            &back_hints(),
+            &mut off,
+            Some(&progress),
+        )?;
+        match read_key()? {
+            KeyCode::Esc => return Ok(false),
+            KeyCode::Char('q') => return Ok(true),
+            k => scroll(k, &mut off),
         }
     }
 }
@@ -449,7 +741,15 @@ fn review(t: &mut DefaultTerminal, demo: bool, steps: &[Step], dry: bool) -> Res
 const LANGUAGES: [Language; 2] = [Language::English, Language::Italian];
 
 fn render_settings(f: &mut Frame, demo: bool, focus: &mut ListState, notice: &str) {
-    let (body, footer) = title(f, tr("Settings", "Impostazioni"), demo);
+    let hints = hint_lines(
+        &[
+            ("↑↓", tr("Choose", "Scegli"), BLUE),
+            (tr("Enter", "Invio"), tr("Save", "Salva"), ACTION),
+            ("Esc", tr("Back", "Indietro"), BLUE),
+        ],
+        f.area().width.saturating_sub(2),
+    );
+    let (body, footer) = title(f, tr("Settings", "Impostazioni"), demo, hints.len());
     let [label, choices, note] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(2),
@@ -485,15 +785,7 @@ fn render_settings(f: &mut Frame, demo: bool, focus: &mut ListState, notice: &st
             .wrap(Wrap { trim: false }),
         note,
     );
-    f.render_widget(
-        Paragraph::new(tr(
-            "↑↓ Choose  Enter Save  Esc Back",
-            "↑↓ Scegli  Invio Salva  Esc Indietro",
-        ))
-        .fg(BLUE)
-        .wrap(Wrap { trim: true }),
-        footer,
-    );
+    f.render_widget(Paragraph::new(hints), footer);
 }
 
 fn settings(t: &mut DefaultTerminal, demo: bool) -> Result<bool> {
@@ -523,16 +815,7 @@ fn settings(t: &mut DefaultTerminal, demo: bool) -> Result<bool> {
 }
 
 fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
-    message(
-        t,
-        demo,
-        tr("Inventory", "Inventario"),
-        tr(
-            "Discovering nodes, LXC and Compose services…",
-            "Rilevamento nodi, LXC e servizi Compose…",
-        ),
-    )?;
-    let mut p = Picker::new(demo)?;
+    let mut p = load_picker(t, demo)?;
     p.notice = notice;
     loop {
         t.draw(|f| p.render(f))?;
@@ -559,13 +842,7 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
                         // Re-read human-readable discovery reasons in the new language.
                         // Keep only selections that remain eligible; never alter a confirmed plan.
                         let key = p.inv.items[i].key();
-                        message(
-                            t,
-                            false,
-                            tr("Inventory", "Inventario"),
-                            tr("Refreshing…", "Aggiornamento…"),
-                        )?;
-                        match Picker::new(false) {
+                        match load_picker(t, false) {
                             Ok(mut next) => {
                                 next.selected = p
                                     .selected
@@ -611,13 +888,7 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
             }
             KeyCode::Char('r' | 'R') => {
                 if !demo {
-                    message(
-                        t,
-                        false,
-                        tr("Inventory", "Inventario"),
-                        tr("Refreshing…", "Aggiornamento…"),
-                    )?;
-                    p = Picker::new(false)?;
+                    p = load_picker(t, false)?;
                 }
             }
             KeyCode::Char(' ') if item.problem.is_none() && !item.excluded(&p.ex) => {
@@ -636,18 +907,42 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
                     continue;
                 }
                 let dry = k != KeyCode::Enter;
-                let result = engine::plan(&p.inv, &p.selected, &p.ex, !dry, demo, |key| {
-                    let _ = message(
-                        t,
-                        demo,
-                        if dry {
-                            "Dry-run"
-                        } else {
-                            tr("Preparing", "Preparazione")
-                        },
-                        &lf!("Checking {key}…", "Verifica di {key}…"),
-                    );
-                });
+                let result = busy(
+                    t,
+                    demo,
+                    if dry {
+                        "Dry-run"
+                    } else {
+                        tr("Preparing", "Preparazione")
+                    },
+                    Activity::counted(
+                        tr("Checking selection…", "Verifica selezione…"),
+                        0,
+                        p.selected.len(),
+                    ),
+                    |send| {
+                        let total = p.selected.len();
+                        let mut completed = 0;
+                        let steps = engine::plan(&p.inv, &p.selected, &p.ex, !dry, demo, |key| {
+                            let _ = send.send(Activity::counted(
+                                lf!("Checking {key}…", "Verifica di {key}…"),
+                                completed,
+                                total,
+                            ));
+                            // Slow only the simulated checks so the demo shows the bar.
+                            if demo {
+                                thread::sleep(Duration::from_millis(250));
+                            }
+                            completed += 1;
+                        })?;
+                        let _ = send.send(Activity::counted(
+                            tr("Review ready", "Riepilogo pronto"),
+                            total,
+                            total,
+                        ));
+                        Ok(steps)
+                    },
+                );
                 match result {
                     Ok(steps) => {
                         if review(t, demo, &steps, dry)? {
@@ -662,8 +957,9 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
                                 demo,
                                 tr("Plan blocked", "Piano bloccato"),
                                 &[format!("{err:#}")],
-                                tr("Esc Back · Q Quit", "Esc Indietro · Q Esci"),
+                                &back_hints(),
                                 &mut off,
+                                None,
                             )?;
                             match read_key()? {
                                 KeyCode::Esc => break,
@@ -698,13 +994,13 @@ pub fn start(demo: bool) -> Result<()> {
 fn startup(t: &mut DefaultTerminal, demo: bool) -> Result<Option<update::Version>> {
     let mut notice = String::new();
     if !demo {
-        message(
+        match busy(
             t,
             false,
             "Moxsmith",
-            tr("Checking for updates…", "Controllo aggiornamenti…"),
-        )?;
-        match update::check() {
+            Activity::new(tr("Checking for updates…", "Controllo aggiornamenti…")),
+            |_| update::check(),
+        ) {
             Ok(Some(version)) => {
                 let lines = [lf!("Installed version: {}", "Versione installata: {}", env!("CARGO_PKG_VERSION")), lf!("New version: {version}", "Nuova versione: {version}"), String::new(), tr("Download the official .deb, verify SHA-256 and start APT. No cluster updates.", "Scarica il pacchetto .deb ufficiale, verifica SHA-256 e avvia APT. Nessun aggiornamento del cluster.").into()];
                 let mut off = 0;
@@ -720,11 +1016,17 @@ fn startup(t: &mut DefaultTerminal, demo: bool) -> Result<Option<update::Version
                             "Aggiornamento Moxsmith disponibile",
                         ),
                         &lines,
-                        tr(
-                            "U Update Moxsmith · Enter/Esc Continue · Q Quit",
-                            "U Aggiorna Moxsmith · Invio/Esc Continua · Q Esci",
-                        ),
+                        &[
+                            ("U", tr("Update Moxsmith", "Aggiorna Moxsmith"), ACTION),
+                            (
+                                tr("Enter/Esc", "Invio/Esc"),
+                                tr("Continue", "Continua"),
+                                BLUE,
+                            ),
+                            ("Q", tr("Quit", "Esci"), EXIT),
+                        ],
                         &mut off,
+                        None,
                     )?;
                     match read_key()? {
                         KeyCode::Char('u' | 'U') => return Ok(Some(version)),
@@ -759,8 +1061,61 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
     #[test]
+    fn progress_bar_reflects_completed_resources() {
+        let area = Rect::new(0, 0, 20, 1);
+        let half = meter(area, Some((1, 2)), 0, BLUE);
+        assert_eq!(half.spans[1].content, "█".repeat(10));
+        assert_eq!(half.width(), 20);
+        assert_eq!(meter(area, Some((0, 4)), 0, BLUE).spans[1].width(), 0);
+        assert_eq!(meter(area, Some((4, 4)), 0, BLUE).spans[1].width(), 20);
+        assert_ne!(meter(area, None, 0, BLUE), meter(area, None, 4, BLUE));
+        assert_eq!(meter(Rect::default(), None, 0, BLUE).width(), 0);
+        assert_eq!(count_label(2, 3), "2/3 · 66%");
+    }
+
+    #[test]
+    fn colored_keys_and_job_result_render_in_both_languages() {
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let hints = [
+            ("S", "Confirm", ACTION),
+            ("X", "Exclude", CAUTION),
+            ("Q", "Quit", EXIT),
+        ];
+        let rows = hint_lines(&hints, 18);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].spans[0].style.bg, Some(ACTION));
+        assert_eq!(rows[1].spans[0].style.bg, Some(CAUTION));
+        assert_eq!(rows[2].spans[0].style.bg, Some(EXIT));
+        let progress = jobs::progress(
+            "PLAN · first\nPLAN · second\nPLAN · third\n1/3 · first · OK · verified\n2/3 · second · ERROR · failed\n3/3 · third · SKIPPED\nSTOP · failed\n",
+        );
+        for language in [Language::English, Language::Italian] {
+            locale::set(language);
+            let mut off = 0;
+            t.draw(|f| {
+                render_display(
+                    f,
+                    true,
+                    "Result",
+                    &[],
+                    &back_hints(),
+                    &mut off,
+                    Some(&progress),
+                )
+            })
+            .unwrap();
+            let b = t.backend().buffer();
+            let text = b.content.iter().map(|c| c.symbol()).collect::<String>();
+            assert!(text.contains("1/3 · 33% OK"));
+            assert!(text.contains(tr("1 failed · 1 skipped", "1 errori · 1 saltate")));
+            assert!(b.content.iter().any(|c| c.symbol() == "█" && c.fg == EXIT));
+        }
+        locale::set(Language::English);
+    }
+
+    #[test]
     fn settings_and_inventory_follow_language() {
-        let mut picker = Picker::new(true).unwrap();
+        let mut picker = Picker::new(true, |_, _| {}).unwrap();
         picker.select(true);
         let selected = picker.selected.clone();
         let mut t = Terminal::new(TestBackend::new(96, 20)).unwrap();
@@ -794,7 +1149,7 @@ mod tests {
 
     #[test]
     fn selection_and_rendering() {
-        let mut p = Picker::new(true).unwrap();
+        let mut p = Picker::new(true, |_, _| {}).unwrap();
         p.select(true);
         assert_eq!(p.selected.len(), 3);
         p.exclude(1).unwrap();
