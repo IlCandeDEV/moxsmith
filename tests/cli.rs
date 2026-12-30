@@ -14,6 +14,11 @@ fn offline_example_is_read_only() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("DEMO · DRY-RUN") && text.contains("ct/502 · excluded"));
     assert!(text.contains("compose/501/webstack/frontend"));
+    assert!(
+        text.contains(
+            "compose/503/sample-app/worker · skipped · Container health check: unhealthy"
+        )
+    );
     assert!(text.lines().last().unwrap().contains("node/node-alpha ·"));
 }
 

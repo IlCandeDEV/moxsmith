@@ -56,6 +56,17 @@ fn output(args: &[&str], input: Option<&str>) -> Result<String> {
         let e = String::from_utf8_lossy(&out.stderr);
         let reason = if e.contains("Host key verification failed") {
             tr("SSH host key not verified", "chiave SSH non verificata")
+        } else if e.contains("Cannot connect to the Docker daemon")
+            || e.contains("Is the docker daemon running?")
+        {
+            tr("Docker daemon unavailable", "Daemon Docker non disponibile")
+        } else if e
+            .contains("permission denied while trying to connect to the Docker daemon socket")
+        {
+            tr(
+                "Docker socket permission denied",
+                "Permesso negato sul socket Docker",
+            )
         } else if e.contains("Permission denied") {
             tr("permission denied", "permesso negato")
         } else if e.contains("Could not get lock") {

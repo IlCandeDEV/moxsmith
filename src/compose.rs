@@ -1,4 +1,4 @@
-use crate::locale::tr;
+use crate::locale::{lf, tr};
 use crate::{
     inventory::{Item, Kind},
     system::{System, json, safe_name},
@@ -46,21 +46,56 @@ fn digest(s: &str) -> bool {
 
 impl Container {
     pub fn problem(&self) -> Option<String> {
-        let reason =
-            if self.status != "running" || !matches!(self.health.as_str(), "healthy" | "none") {
-                tr("Not ready", "Non pronto")
-            } else if self.oneoff {
-                "One-off"
-            } else if self.image.contains('@') {
-                tr("Pinned digest", "Digest fissato")
-            } else if !path(&self.dir) || !self.files.split(',').all(path) || self.hash.is_empty() {
-                tr("Incomplete context", "Contesto incompleto")
-            } else if !self.env_file.is_empty() && !self.env_file.split(',').all(path) {
-                tr("Environment cannot be reproduced", "Env non riproducibile")
-            } else {
-                return None;
-            };
-        Some(reason.to_string())
+        // Keep the exact same eligibility checks, but distinguish the observed
+        // container state and the missing metadata. Never expose env values or paths.
+        let reason = if self.status != "running" {
+            lf!(
+                "Container not running (state: {})",
+                "Container non in esecuzione (stato: {})",
+                self.status
+            )
+        } else if !matches!(self.health.as_str(), "healthy" | "none") {
+            lf!(
+                "Container health check: {}",
+                "Healthcheck container: {}",
+                self.health
+            )
+        } else if self.oneoff {
+            tr("One-off Compose container", "Container Compose one-off").into()
+        } else if self.image.contains('@') {
+            tr(
+                "Image pinned to a digest; intentionally not updated",
+                "Immagine fissata a un digest; aggiornamento escluso",
+            )
+            .into()
+        } else if !path(&self.dir) {
+            tr(
+                "Compose working directory missing or not absolute",
+                "Directory di lavoro Compose assente o non assoluta",
+            )
+            .into()
+        } else if !self.files.split(',').all(path) {
+            tr(
+                "Compose configuration file path missing or invalid",
+                "Percorso file di configurazione Compose assente o non valido",
+            )
+            .into()
+        } else if self.hash.is_empty() {
+            tr(
+                "Compose configuration hash missing",
+                "Hash configurazione Compose assente",
+            )
+            .into()
+        } else if !self.env_file.is_empty() && !self.env_file.split(',').all(path) {
+            tr(
+                "Compose env-file path cannot be reproduced safely",
+                "Percorso env-file Compose non riproducibile in sicurezza",
+            )
+            .into()
+        } else {
+            return None;
+        };
+        Some(reason)
     }
     fn cmd<'a>(&'a self, args: &[&'a str]) -> Vec<&'a str> {
         let mut v = vec![
@@ -358,6 +393,51 @@ mod tests {
             assert!(parse(&s).unwrap()[0].problem().is_some())
         }
     }
+    #[test]
+    fn explains_distinct_compose_blockers() {
+        let c = Container {
+            project: "demo".into(),
+            service: "app".into(),
+            dir: "/srv/demo".into(),
+            files: "/srv/demo/compose.yaml".into(),
+            hash: "abc".into(),
+            oneoff: false,
+            env_file: "".into(),
+            status: "running".into(),
+            health: "healthy".into(),
+            image: "demo:latest".into(),
+            image_id: format!("sha256:{}", "a".repeat(64)),
+            id: "demo-id".into(),
+        };
+        let mut bad = c.clone();
+        bad.status = "exited".into();
+        assert_eq!(
+            bad.problem().as_deref(),
+            Some("Container not running (state: exited)")
+        );
+        let mut bad = c.clone();
+        bad.health = "starting".into();
+        assert_eq!(
+            bad.problem().as_deref(),
+            Some("Container health check: starting")
+        );
+        let mut bad = c.clone();
+        bad.hash.clear();
+        assert_eq!(
+            bad.problem().as_deref(),
+            Some("Compose configuration hash missing")
+        );
+        let mut bad = c.clone();
+        bad.image = format!("demo@{}", c.image_id);
+        assert!(bad.problem().unwrap().contains("pinned to a digest"));
+        let mut bad = c.clone();
+        bad.env_file = "relative-private.env".into();
+        let reason = bad.problem().unwrap();
+        assert!(reason.contains("env-file path"));
+        assert!(!reason.contains("relative-private.env"));
+        assert!(c.problem().is_none());
+    }
+
     #[test]
     fn local_build_blocked() {
         assert!(

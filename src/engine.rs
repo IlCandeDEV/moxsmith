@@ -408,7 +408,13 @@ pub fn demo() -> Inventory {
             vec!["frontend", "cache"],
         ),
         ("node-alpha", 502, "sample-tools", "alpine", vec![]),
-        ("node-beta", 503, "sample-app", "ubuntu", vec!["backend"]),
+        (
+            "node-beta",
+            503,
+            "sample-app",
+            "ubuntu",
+            vec!["backend", "worker"],
+        ),
     ] {
         if id != 502 {
             items.push(host(node))
@@ -424,6 +430,13 @@ pub fn demo() -> Inventory {
             items.push(Item {
                 kind: Kind::Compose(name.into(), s.into()),
                 name: format!("{name}/{s}"),
+                problem: (s == "worker").then(|| {
+                    tr(
+                        "Container health check: unhealthy",
+                        "Healthcheck container: unhealthy",
+                    )
+                    .into()
+                }),
                 ..ct.clone()
             });
         }
@@ -446,7 +459,12 @@ mod tests {
         use crate::locale::{self, Language};
         let inv = demo();
         let ex = Exclusions::new();
-        let selected = inv.items.iter().map(Item::key).collect();
+        let selected = inv
+            .items
+            .iter()
+            .filter(|i| i.problem.is_none())
+            .map(Item::key)
+            .collect();
         locale::set(Language::English);
         let en = plan(&inv, &selected, &ex, false, true, drop).unwrap();
         assert!(en.iter().any(|s| s.line().contains("packages")));
@@ -492,7 +510,7 @@ mod tests {
         let s = inv
             .items
             .iter()
-            .filter(|i| !i.excluded(&ex))
+            .filter(|i| !i.excluded(&ex) && i.problem.is_none())
             .map(Item::key)
             .collect();
         let steps = plan(&inv, &s, &ex, false, true, drop).unwrap();

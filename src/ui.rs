@@ -1,7 +1,7 @@
 use crate::locale::{self, Language, lf, tr};
 use crate::{
     engine::{self, Selection, Step},
-    inventory::{self, Inventory, Kind},
+    inventory::{self, Inventory, Item, Kind},
     jobs,
     storage::{self, Exclusions},
     update,
@@ -17,24 +17,24 @@ use ratatui::{
 };
 use std::{io::IsTerminal, sync::mpsc, thread, time::Duration};
 
-const BLUE: Color = Color::Cyan;
+const BLUE: Color = Color::LightCyan;
 const LOW: Color = Color::DarkGray;
 // Keycaps have semantic colors; the label is always visible without color.
 type Hint = (&'static str, &'static str, Color);
-const ACTION: Color = Color::Green;
-const CAUTION: Color = Color::Yellow;
-const EXIT: Color = Color::Red;
-const SETTINGS: Color = Color::Magenta;
+const ACTION: Color = Color::LightGreen;
+const CAUTION: Color = Color::LightYellow;
+const EXIT: Color = Color::LightRed;
+const SETTINGS: Color = Color::LightMagenta;
 
 fn hint_lines(hints: &[Hint], width: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut line = Line::default();
     for &(key, label, color) in hints {
         let cap = Span::styled(
-            format!(" {key} "),
+            format!("[{key}]"),
             Style::new().fg(Color::Black).bg(color).bold(),
         );
-        let text = Span::raw(format!(" {label}"));
+        let text = Span::raw(format!(" {label}")).bold();
         let size = cap.width() + text.width();
         if !line.spans.is_empty() && line.width() + 2 + size > usize::from(width) {
             lines.push(line);
@@ -49,6 +49,27 @@ fn hint_lines(hints: &[Hint], width: u16) -> Vec<Line<'static>> {
         lines.push(line);
     }
     lines
+}
+
+fn ellipsize(text: &str, max_width: usize) -> String {
+    if Span::raw(text).width() <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut result = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = Span::raw(ch.to_string()).width();
+        if used + w >= max_width {
+            break;
+        }
+        result.push(ch);
+        used += w;
+    }
+    result.push('…');
+    result
 }
 
 fn back_hints() -> [Hint; 2] {
@@ -73,9 +94,9 @@ fn title(f: &mut Frame, label: &str, demo: bool, footer_lines: usize) -> (Rect, 
     let tag = if demo { " DEMO " } else { " PVE 9 " };
     f.render_widget(
         Line::from(vec![
-            " MOXSMITH ".black().on_cyan().bold(),
+            " MOXSMITH ".black().bg(BLUE).bold(),
             format!(" v{}  ", env!("CARGO_PKG_VERSION")).fg(LOW),
-            tag.black().on_yellow().bold(),
+            tag.black().bg(CAUTION).bold(),
         ]),
         header,
     );
@@ -227,6 +248,104 @@ fn read_key() -> Result<KeyCode> {
     }
 }
 
+struct ResourceStatus {
+    mark: &'static str,
+    label: &'static str,
+    color: Color,
+    reason: Option<String>,
+}
+
+fn resource_status(item: &Item, ex: &Exclusions, selected: &Selection) -> ResourceStatus {
+    let key = item.key();
+    if item.excluded(ex) {
+        let reason = if ex.contains(&key) {
+            tr(
+                "Saved rule for this resource",
+                "Regola salvata per questa risorsa",
+            )
+            .into()
+        } else if ex.contains(&format!("node/{}", item.node)) {
+            lf!(
+                "Parent node {} is excluded",
+                "Il nodo padre {} è escluso",
+                item.node
+            )
+        } else if let Some(ct) = item.ct {
+            lf!("Parent LXC {ct} is excluded", "LXC padre {ct} è escluso")
+        } else {
+            tr("Excluded by a saved rule", "Escluso da una regola salvata").into()
+        };
+        ResourceStatus {
+            mark: "[-]",
+            label: tr("Excluded", "Escluso"),
+            color: CAUTION,
+            reason: Some(reason),
+        }
+    } else if let Some(reason) = &item.problem {
+        ResourceStatus {
+            mark: "[!]",
+            label: tr("Blocked", "Bloccato"),
+            color: EXIT,
+            reason: Some(crate::system::clean(reason)),
+        }
+    } else if selected.contains(&key) {
+        ResourceStatus {
+            mark: "[x]",
+            label: tr("Selected", "Selezionato"),
+            color: ACTION,
+            reason: None,
+        }
+    } else {
+        ResourceStatus {
+            mark: "[ ]",
+            label: tr("Ready", "Pronto"),
+            color: Color::Reset,
+            reason: None,
+        }
+    }
+}
+
+fn resource_details(item: &Item, ex: &Exclusions, selected: &Selection) -> Vec<String> {
+    let status = resource_status(item, ex, selected);
+    let mut lines = vec![
+        lf!("Resource: {}", "Risorsa: {}", item.name),
+        lf!("ID: {}", "ID: {}", item.key()),
+        lf!("Node: {}", "Nodo: {}", item.node),
+        lf!("Type: {}", "Tipo: {}", item.label()),
+        lf!("Status: {}", "Stato: {}", status.label),
+        String::new(),
+    ];
+    if let Some(reason) = status.reason {
+        lines.push(lf!("Reason: {reason}", "Motivo: {reason}"));
+        if item.excluded(ex) {
+            if let Some(problem) = &item.problem {
+                lines.push(lf!(
+                    "Discovery: {}",
+                    "Rilevamento: {}",
+                    crate::system::clean(problem)
+                ));
+            }
+            lines.push(String::new());
+            lines.push(tr(
+                "X toggles the resource's exclusion. Parent exclusions must be changed on the parent. R reloads inventory.",
+                "X cambia l'esclusione della risorsa. Le esclusioni ereditate si modificano sul padre. R rilegge l'inventario."
+            ).into());
+        } else {
+            lines.push(String::new());
+            lines.push(tr(
+                "This resource cannot be selected. Review the condition above, then press R to rescan if the state changes.",
+                "Questa risorsa non è selezionabile. Verifica la condizione indicata, poi premi R per rileggere se lo stato cambia."
+            ).into());
+        }
+    } else {
+        lines.push(tr(
+            "No blocker found during discovery. Additional safety checks run when preparing the plan.",
+            "Nessun blocco rilevato nell'inventario. Ulteriori verifiche di sicurezza avvengono durante la preparazione del piano."
+        ).into());
+    }
+    lines
+}
+
 struct Picker {
     inv: Inventory,
     ex: Exclusions,
@@ -259,9 +378,10 @@ impl Picker {
         })
     }
     fn render(&mut self, f: &mut Frame) {
-        let mut hints = hint_lines(
+        let hints = hint_lines(
             &[
                 ("↑↓", tr("Move", "Muovi"), BLUE),
+                ("I", tr("Details", "Dettagli"), BLUE),
                 (tr("Space", "Spazio"), tr("Select", "Seleziona"), ACTION),
                 ("A", tr("All", "Tutti"), ACTION),
                 ("D", "Docker", ACTION),
@@ -278,50 +398,83 @@ impl Picker {
             ],
             f.area().width.saturating_sub(2),
         );
-        let (area, footer) = title(f, &self.inv.status, self.demo, hints.len() + 1);
+        let (body, footer) = title(f, &self.inv.status, self.demo, hints.len());
+        let item = &self.inv.items[self.focus.selected().unwrap_or_default()];
+        let status = resource_status(item, &self.ex, &self.selected);
+        let mut detail_line = vec![Span::styled(
+            status.label,
+            Style::new().fg(status.color).bold(),
+        )];
+        if let Some(reason) = &status.reason {
+            detail_line.push(Span::raw(format!(": {reason}")));
+        }
+        let info = if self.notice.is_empty() {
+            Line::from(lf!(
+                "{} selected · {} · {}",
+                "{} scelte · {} · {}",
+                self.selected.len(),
+                item.key(),
+                item.label()
+            ))
+            .fg(BLUE)
+        } else {
+            Line::from(self.notice.as_str()).fg(CAUTION).bold()
+        };
+        // Reserve a wrapped detail panel so a long blocker is not squeezed
+        // into one line beside the resource ID. I always opens the full text.
+        let details = Paragraph::new(vec![Line::from(detail_line), info]).wrap(Wrap { trim: true });
+        let detail_height = details
+            .line_count(body.width)
+            .min(4)
+            .min(usize::from(body.height.saturating_sub(1))) as u16;
+        let [area, detail_area] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(detail_height)]).areas(body);
         let width = area.width as usize;
         let compact = width < 59;
+        // On wide consoles reserve space for the actual reason, rather than
+        // allocating almost the entire row to the resource name.
+        let name_width = if compact {
+            width.saturating_sub(7)
+        } else {
+            (width / 3).clamp(16, 40)
+        };
         let rows: Vec<ListItem> = self
             .inv
             .items
             .iter()
             .map(|item| {
-                let host = matches!(item.kind, Kind::Host);
-                let key = item.key();
-                let excluded = item.excluded(&self.ex);
-                let on = self.selected.contains(&key);
-                let (mark, color, state) = if excluded {
-                    ("[-]", Color::Yellow, tr("Excluded", "Escluso"))
-                } else if item.problem.is_some() {
-                    ("[!]", Color::Red, tr("Blocked", "Bloccato"))
-                } else if on {
-                    ("[x]", Color::Green, tr("Selected", "Selezionato"))
-                } else {
-                    ("[ ]", LOW, "")
-                };
+                let state = resource_status(item, &self.ex, &self.selected);
                 let indent = match item.kind {
                     Kind::Host => "",
                     Kind::Guest(_) => "  ",
                     Kind::Compose(..) => "    ",
                 };
-                let used = if compact { 7 } else { 31 };
-                let n = width.saturating_sub(used);
                 let name = format!("{indent}{}", item.name);
-                let style = if host {
+                let style = if matches!(item.kind, Kind::Host) {
                     Style::new().bold()
                 } else {
                     Style::new()
                 };
                 let mut line = vec![
-                    Span::styled(mark, Style::new().fg(color)),
-                    Span::styled(format!(" {name:<n$.n$} "), style),
+                    Span::styled(state.mark, Style::new().fg(state.color).bold()),
+                    Span::styled(format!(" {name:<name_width$.name_width$} "), style),
                 ];
                 if !compact {
                     line.push(Span::styled(
                         format!("{:<11.11}", item.label()),
                         Style::new().fg(BLUE),
                     ));
-                    line.push(Span::styled(state, Style::new().fg(color)));
+                    line.push(Span::styled(
+                        state.label,
+                        Style::new().fg(state.color).bold(),
+                    ));
+                    if let Some(reason) = state.reason {
+                        let remaining =
+                            width.saturating_sub(5 + line.iter().map(Span::width).sum::<usize>());
+                        if remaining > 0 {
+                            line.push(Span::raw(format!(" · {}", ellipsize(&reason, remaining))));
+                        }
+                    }
                 }
                 ListItem::new(Line::from(line))
             })
@@ -330,25 +483,7 @@ impl Picker {
             .highlight_symbol("› ")
             .highlight_style(Style::new().reversed());
         f.render_stateful_widget(list, area, &mut self.focus);
-        let i = self.focus.selected().unwrap_or_default();
-        let item = &self.inv.items[i];
-        let reason = if item.excluded(&self.ex) {
-            tr("Excluded", "Escluso")
-        } else {
-            item.problem.as_deref().unwrap_or(tr("Ready", "Pronto"))
-        };
-        let info = if self.notice.is_empty() {
-            lf!(
-                "{} selected · {} · {} · {reason}",
-                "{} scelte · {} · {} · {reason}",
-                self.selected.len(),
-                item.key(),
-                item.label()
-            )
-        } else {
-            self.notice.clone()
-        };
-        hints.insert(0, Line::from(info).fg(Color::Yellow));
+        f.render_widget(details, detail_area);
         f.render_widget(Paragraph::new(hints), footer);
     }
 
@@ -497,9 +632,14 @@ fn render_display(
     let lines: Vec<Line> = lines
         .iter()
         .map(|s| {
-            let color = if s.contains("STOP") || s.contains("ERRORE") || s.contains("ERROR") {
+            let color = if s.starts_with(tr("Status: Blocked", "Stato: Bloccato"))
+                || s.contains("STOP")
+                || s.contains("ERRORE")
+                || s.contains("ERROR")
+            {
                 EXIT
-            } else if s.contains("SALTATO")
+            } else if s.starts_with(tr("Status: Excluded", "Stato: Escluso"))
+                || s.contains("SALTATO")
                 || s.contains("SKIPPED")
                 || s.contains("Invariato")
                 || s.contains("Unchanged")
@@ -540,6 +680,27 @@ fn display(
 ) -> Result<()> {
     t.draw(|f| render_display(f, demo, heading, lines, hints, offset, progress))?;
     Ok(())
+}
+
+fn inspect_resource(t: &mut DefaultTerminal, p: &Picker, index: usize) -> Result<bool> {
+    let lines = resource_details(&p.inv.items[index], &p.ex, &p.selected);
+    let mut off = 0;
+    loop {
+        display(
+            t,
+            p.demo,
+            tr("Resource details", "Dettagli risorsa"),
+            &lines,
+            &back_hints(),
+            &mut off,
+            None,
+        )?;
+        match read_key()? {
+            KeyCode::Esc | KeyCode::Char('i') => return Ok(false),
+            KeyCode::Char('q') => return Ok(true),
+            k => scroll(k, &mut off),
+        }
+    }
 }
 
 fn scroll(k: KeyCode, off: &mut u16) {
@@ -764,10 +925,7 @@ fn render_settings(f: &mut Frame, demo: bool, focus: &mut ListState, notice: &st
             let active = locale::current() == language;
             let mark = if active { "[x]" } else { "[ ]" };
             ListItem::new(Line::from(vec![
-                Span::styled(
-                    mark,
-                    Style::new().fg(if active { Color::Green } else { LOW }),
-                ),
+                Span::styled(mark, Style::new().fg(if active { ACTION } else { LOW })),
                 Span::raw(format!(" {name}")),
             ]))
         })
@@ -781,7 +939,7 @@ fn render_settings(f: &mut Frame, demo: bool, focus: &mut ListState, notice: &st
     );
     f.render_widget(
         Paragraph::new(notice)
-            .fg(Color::Yellow)
+            .fg(CAUTION)
             .wrap(Wrap { trim: false }),
         note,
     );
@@ -829,6 +987,11 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
             KeyCode::Down | KeyCode::Char('j') => {
                 p.focus.select(Some((i + 1).min(p.inv.items.len() - 1)))
             }
+            KeyCode::Char('i') => {
+                if inspect_resource(t, &p, i)? {
+                    return Ok(());
+                }
+            }
             KeyCode::Char('a' | 'A') => p.select(false),
             KeyCode::Char('d' | 'D') => p.select(true),
             KeyCode::Char('x' | 'X') => {
@@ -838,7 +1001,9 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
             }
             KeyCode::Char('g' | 'G') | KeyCode::F(2) => {
                 if settings(t, demo)? {
-                    if !demo {
+                    if demo {
+                        p.inv = engine::demo();
+                    } else {
                         // Re-read human-readable discovery reasons in the new language.
                         // Keep only selections that remain eligible; never alter a confirmed plan.
                         let key = p.inv.items[i].key();
@@ -895,6 +1060,12 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
                 let key = item.key();
                 if !p.selected.remove(&key) {
                     p.selected.insert(key);
+                }
+            }
+            KeyCode::Char(' ') => {
+                // Attempts to select an unavailable resource must explain why.
+                if inspect_resource(t, &p, i)? {
+                    return Ok(());
                 }
             }
             KeyCode::Enter | KeyCode::Char('p' | 'P') => {
@@ -1083,7 +1254,9 @@ mod tests {
         ];
         let rows = hint_lines(&hints, 18);
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].spans[0].style.bg, Some(ACTION));
+        assert_eq!(rows[0].spans[0].style.bg, Some(Color::LightGreen));
+        assert_eq!(rows[0].spans[0].style.fg, Some(Color::Black));
+        assert_eq!(rows[0].spans[0].content, "[S]");
         assert_eq!(rows[1].spans[0].style.bg, Some(CAUTION));
         assert_eq!(rows[2].spans[0].style.bg, Some(EXIT));
         let progress = jobs::progress(
@@ -1111,6 +1284,72 @@ mod tests {
             assert!(b.content.iter().any(|c| c.symbol() == "█" && c.fg == EXIT));
         }
         locale::set(Language::English);
+    }
+
+    #[test]
+    fn blocked_reason_visible_and_full_details_available() {
+        for language in [Language::English, Language::Italian] {
+            locale::set(language);
+            let mut p = Picker::new(true, |_, _| {}).unwrap();
+            let index = p
+                .inv
+                .items
+                .iter()
+                .position(|i| i.key() == "compose/503/sample-app/worker")
+                .unwrap();
+            p.focus.select(Some(index));
+            p.select(false);
+            let item = &p.inv.items[index];
+            assert!(!p.selected.contains(&item.key()));
+            let reason = tr(
+                "Container health check: unhealthy",
+                "Healthcheck container: unhealthy",
+            );
+            let details = resource_details(item, &p.ex, &p.selected).join("\n");
+            assert!(details.contains(reason));
+            assert!(details.contains(tr("Status: Blocked", "Stato: Bloccato")));
+            let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
+            t.draw(|f| p.render(f)).unwrap();
+            let text = t
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(
+                text.contains(&format!("{} · {reason}", tr("Blocked", "Bloccato"))),
+                "{text}"
+            );
+            assert!(text.contains(&format!("{}: {reason}", tr("Blocked", "Bloccato"))));
+            assert!(text.contains(tr("[I] Details", "[I] Dettagli")));
+            let mut t = Terminal::new(TestBackend::new(42, 12)).unwrap();
+            t.draw(|f| p.render(f)).unwrap();
+            let text = t
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(text.contains(tr("[I] Details", "[I] Dettagli")));
+        }
+        locale::set(Language::English);
+    }
+
+    #[test]
+    fn excluded_descendants_show_parent_rule() {
+        let p = Picker::new(true, |_, _| {}).unwrap();
+        let compose = p
+            .inv
+            .items
+            .iter()
+            .find(|i| i.key() == "compose/501/webstack/frontend")
+            .unwrap();
+        let ex = Exclusions::from(["ct/501".into()]);
+        let state = resource_status(compose, &ex, &p.selected);
+        assert_eq!(state.label, "Excluded");
+        assert_eq!(state.reason.as_deref(), Some("Parent LXC 501 is excluded"));
     }
 
     #[test]

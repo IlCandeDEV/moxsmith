@@ -126,6 +126,15 @@ fn discovery_reports_real_node_and_lxc_progress() {
     .unwrap();
     // One node, two LXC entries (one stopped), one discovered Compose service.
     assert_eq!(inv.items.len(), 4);
+    assert_eq!(
+        inv.items
+            .iter()
+            .find(|i| i.key() == "ct/302")
+            .unwrap()
+            .problem
+            .as_deref(),
+        Some("LXC not running (state: stopped)")
+    );
     assert_eq!(counts, [(0, 3), (1, 3), (2, 3), (3, 3)]);
     assert!(writes().is_empty());
 }

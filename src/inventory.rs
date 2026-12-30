@@ -352,7 +352,7 @@ pub fn discover_with_progress(
             ct: None,
             kind: Kind::Host,
             name: node.clone(),
-            problem: (!online).then(|| "Offline".into()),
+            problem: (!online).then(|| tr("Node is offline", "Nodo offline").into()),
         };
         let skip = !online || host.excluded(ex);
         items.push(host);
@@ -370,14 +370,30 @@ pub fn discover_with_progress(
                 problem: None,
             };
             if skip || v[3] != "running" || v[4] == "1" || item.excluded(ex) {
-                item.problem = Some(
-                    if v[3] != "running" || v[4] == "1" {
-                        tr("Not running / template", "Non attivo / template")
-                    } else {
-                        tr("Reload with R", "Rileggere con R")
-                    }
-                    .into(),
-                );
+                item.problem = Some(if v[4] == "1" {
+                    tr(
+                        "LXC is a template, not an updatable guest",
+                        "LXC è un template, non un guest aggiornabile",
+                    )
+                    .into()
+                } else if v[3] != "running" {
+                    lf!(
+                        "LXC not running (state: {})",
+                        "LXC non in esecuzione (stato: {})",
+                        v[3]
+                    )
+                } else if !online {
+                    lf!(
+                        "Parent node {node} is offline",
+                        "Il nodo padre {node} è offline"
+                    )
+                } else {
+                    tr(
+                        "Discovery skipped because of exclusion; reload with R after enabling",
+                        "Rilevamento saltato per esclusione; premere R dopo aver riattivato",
+                    )
+                    .into()
+                });
                 items.push(item);
                 continue;
             }
@@ -387,12 +403,18 @@ pub fn discover_with_progress(
             {
                 Ok(os) => {
                     if !matches!(os.as_str(), "debian" | "ubuntu" | "alpine") {
-                        item.problem = Some(tr("Unsupported OS", "OS non supportato").into())
+                        item.problem = Some(lf!(
+                            "OS {os} not supported (Debian, Ubuntu and Alpine only)",
+                            "OS {os} non supportato (solo Debian, Ubuntu e Alpine)"
+                        ))
                     }
                     item.kind = Kind::Guest(os)
                 }
                 Err(e) => {
-                    item.problem = Some(format!("{e:#}"));
+                    item.problem = Some(lf!(
+                        "Unable to identify LXC OS · {e:#}",
+                        "Impossibile identificare OS LXC · {e:#}"
+                    ));
                     items.push(item);
                     continue;
                 }
@@ -410,7 +432,11 @@ pub fn discover_with_progress(
                             .filter(|s| s.project == project && s.service == service)
                             .collect();
                         let problem = if group.len() != 1 {
-                            Some(tr("Multiple instances", "Più istanze").into())
+                            Some(lf!(
+                                "{} Compose instances; only a single instance is supported",
+                                "{} istanze Compose; supportata solo un'istanza",
+                                group.len()
+                            ))
                         } else {
                             group[0].problem()
                         };
