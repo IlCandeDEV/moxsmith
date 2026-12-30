@@ -10,7 +10,7 @@ Maintaining a Proxmox cluster often means connecting to multiple nodes and conta
 
 ## Install
 
-On **one Proxmox VE 9 (amd64) node**, open a root shell and run this command once a [release](https://github.com/IlCandeDEV/moxsmith/releases) is published:
+On your Proxmox VE 9 (amd64) node, open a root shell and run this command once a [release](https://github.com/IlCandeDEV/moxsmith/releases) is published:
 
 ```sh
 (cd "$(mktemp -d)" && BASE=https://github.com/IlCandeDEV/moxsmith/releases/latest/download && curl -fLO "$BASE/moxsmith_amd64.deb" && curl -fLO "$BASE/SHA256SUMS" && sha256sum -c SHA256SUMS && apt install ./moxsmith_amd64.deb)
