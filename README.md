@@ -10,11 +10,11 @@ Maintaining a Proxmox cluster often means connecting to multiple nodes and conta
 
 ## Preview
 
-![Moxsmith inventory in demo mode](docs/screenshots/inventory-v0.2.0.png)
+![Moxsmith inventory in demo mode](docs/screenshots/inventory-v0.3.0.png)
 
 *Cluster inventory and resource selection · Demo*
 
-![Moxsmith update review in demo mode](docs/screenshots/review-v0.2.0.png)
+![Moxsmith update review in demo mode](docs/screenshots/review-v0.3.0.png)
 
 *Update plan before confirmation · Demo*
 
@@ -25,6 +25,7 @@ Maintaining a Proxmox cluster often means connecting to multiple nodes and conta
 - Select resources individually, exclude services and review changes before execution.
 - Stop on anomalies and keep local maintenance logs.
 - Check for new Moxsmith releases at startup.
+- English and Italian interface, with a saved language preference.
 
 ## Documentation
 

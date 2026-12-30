@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use crate::system::safe_name;
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
@@ -19,7 +20,10 @@ pub fn private_dir(path: &str) -> Result<()> {
     let m = p.symlink_metadata()?;
     ensure!(
         m.is_dir() && m.uid() == 0 && m.mode() & 0o077 == 0,
-        "{path} deve essere una directory root con permessi 0700"
+        crate::locale::lf!(
+            "{path} must be a root-owned directory with mode 0700",
+            "{path} deve essere una directory root con permessi 0700"
+        )
     );
     Ok(())
 }
@@ -62,7 +66,10 @@ fn parse(text: &str) -> Result<Exclusions> {
                 ["compose", id, p, s] => is_id(id) && safe_name(p) && safe_name(s),
                 _ => false,
             },
-            "Regola non valida in {ETC}/exclude"
+            crate::locale::lf!(
+                "Invalid rule in {ETC}/exclude",
+                "Regola non valida in {ETC}/exclude"
+            )
         );
         keys.insert(key.to_string());
     }
@@ -82,7 +89,7 @@ pub fn load() -> Result<Exclusions> {
     match fs::symlink_metadata(&p) {
         Ok(m) => ensure!(
             m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0,
-            "File esclusioni non sicuro"
+            tr("Unsafe exclusions file", "File esclusioni non sicuro")
         ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Exclusions::new()),
         Err(e) => return Err(e.into()),
@@ -98,10 +105,20 @@ pub fn save(old: &Exclusions, new: &Exclusions) -> Result<()> {
         .mode(0o600)
         .write(true)
         .open(format!("{ETC}/.lock"))?;
-    lock.try_lock().context("Esclusioni in modifica")?;
-    ensure!(&load()? == old, "Esclusioni modificate, riaprire la TUI");
+    lock.try_lock()
+        .context(tr("Exclusions are being edited", "Esclusioni in modifica"))?;
+    ensure!(
+        &load()? == old,
+        tr(
+            "Exclusions changed; reopen the TUI",
+            "Esclusioni modificate, riaprire la TUI"
+        )
+    );
     let text = new.iter().map(|k| format!("{k}\n")).collect::<String>();
-    ensure!(parse(&text)? == *new, "Esclusioni non valide");
+    ensure!(
+        parse(&text)? == *new,
+        tr("Invalid exclusions", "Esclusioni non valide")
+    );
     atomic(ETC, "exclude", &text)
 }
 

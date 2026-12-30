@@ -1,3 +1,4 @@
+use crate::locale::{lf, tr};
 use crate::{
     compose,
     storage::Exclusions,
@@ -66,7 +67,7 @@ fn pve(path: &str, expr: &'static str) -> Result<String> {
         "--output-format",
         "json",
     ])?;
-    json(&s, expr, &[]).with_context(|| format!("Risposta {path}"))
+    json(&s, expr, &[]).with_context(|| lf!("Response {path}", "Risposta {path}"))
 }
 const STATUS: &str = r#"
     for my $r (@$j) {
@@ -95,40 +96,59 @@ fn cluster(text: &str, configured: bool) -> Result<Cluster> {
         let v = line.split('\t').collect::<Vec<_>>();
         ensure!(
             matches!(v.len(), 4 | 5) && safe_name(v[1]),
-            "Formato cluster non valido"
+            tr("Invalid cluster format", "Formato cluster non valido")
         );
         match v[0] {
             "cluster" => {
-                ensure!(v[2] == "1" && name.is_none(), "Cluster senza quorum");
+                ensure!(
+                    v[2] == "1" && name.is_none(),
+                    tr("Cluster has no quorum", "Cluster senza quorum")
+                );
                 name = Some((v[1], v[3].parse::<usize>()?));
             }
             "node" => {
                 if let Some(ip) = v.get(4).filter(|s| !s.is_empty()) {
-                    addresses.insert(v[1].to_owned(), ip.parse().context("IP nodo non valido")?);
+                    addresses.insert(
+                        v[1].to_owned(),
+                        ip.parse()
+                            .context(tr("Invalid node IP", "IP nodo non valido"))?,
+                    );
                 }
                 ensure!(
                     nodes.insert(v[1].to_owned(), v[3] == "1").is_none(),
-                    "Nodo duplicato"
+                    tr("Duplicate node", "Nodo duplicato")
                 );
                 if v[2] == "1" {
-                    ensure!(here.replace(v[1].to_owned()).is_none(), "Più nodi locali")
+                    ensure!(
+                        here.replace(v[1].to_owned()).is_none(),
+                        tr("Multiple local nodes", "Più nodi locali")
+                    )
                 }
             }
-            _ => bail!("Tipo sconosciuto"),
+            _ => bail!(tr("Unknown type", "Tipo sconosciuto")),
         }
     }
-    let local = here.context("Nodo locale assente")?;
-    ensure!(nodes[&local], "Nodo locale offline");
+    let local = here.context(tr("Local node missing", "Nodo locale assente"))?;
+    ensure!(
+        nodes[&local],
+        tr("Local node offline", "Nodo locale offline")
+    );
     let status = if let Some((n, count)) = name {
         ensure!(
             configured && nodes.len() == count,
-            "Inventario cluster incompleto"
+            tr(
+                "Incomplete cluster inventory",
+                "Inventario cluster incompleto"
+            )
         );
         format!("{n} · quorum OK")
     } else {
         ensure!(
             !configured && nodes.len() == 1,
-            "Impossibile verificare il quorum"
+            tr(
+                "Unable to verify quorum",
+                "Impossibile verificare il quorum"
+            )
         );
         "Standalone".to_string()
     };
@@ -149,17 +169,20 @@ fn votes(report: &str, device: bool) -> Result<()> {
                 .map(|(_, v)| v.trim())
         })
     };
-    ensure!(field("Quorate") == Some("Yes"), "Corosync senza quorum");
+    ensure!(
+        field("Quorate") == Some("Yes"),
+        tr("Corosync has no quorum", "Corosync senza quorum")
+    );
     let count = |key| -> Result<u32> {
         Ok(field(key)
             .and_then(|v| v.split_whitespace().next())
-            .context("Voti non disponibili")?
+            .context(tr("Votes unavailable", "Voti non disponibili"))?
             .parse()?)
     };
     let needed = count("Quorum")?;
     ensure!(
         needed > 0 && count("Total votes")? >= needed,
-        "Voti insufficienti"
+        tr("Insufficient votes", "Voti insufficienti")
     );
     if device
         || field("Flags")
@@ -171,7 +194,13 @@ fn votes(report: &str, device: bool) -> Result<()> {
             .lines()
             .filter(|s| s.contains("(local)"))
             .any(|s| s.split_whitespace().any(|f| f.starts_with("A,")));
-        ensure!(alive, "QDevice non raggiungibile o non verificabile");
+        ensure!(
+            alive,
+            tr(
+                "QDevice unreachable or unverifiable",
+                "QDevice non raggiungibile o non verificabile"
+            )
+        );
     }
     Ok(())
 }
@@ -199,40 +228,52 @@ pub fn os(release: &str) -> Result<String> {
     let id = release
         .lines()
         .find_map(|s| s.strip_prefix("ID="))
-        .context("ID OS assente")?
+        .context(tr("OS ID missing", "ID OS assente"))?
         .trim_matches(['"', '\'']);
-    ensure!(safe_name(id), "ID OS non valido");
+    ensure!(safe_name(id), tr("Invalid OS ID", "ID OS non valido"));
     Ok(id.to_string())
 }
 
 pub fn guard(sys: &System, item: &Item, ex: &Exclusions) -> Result<()> {
     ensure!(
         !item.excluded(ex) && item.problem.is_none(),
-        "Risorsa esclusa o non disponibile"
+        tr(
+            "Resource excluded or unavailable",
+            "Risorsa esclusa o non disponibile"
+        )
     );
     let c = current()?;
     ensure!(
         c.local == sys.local && c.nodes.get(&item.node) == Some(&true),
-        "Nodo assente o offline"
+        tr("Node missing or offline", "Nodo assente o offline")
     );
     let read = |args: &[&str]| sys.read(&item.node, None, args);
     ensure!(
         read(&["hostname", "-s"])?.trim() == item.node,
-        "Identità nodo diversa dall'inventario"
+        tr(
+            "Node identity differs from inventory",
+            "Identità nodo diversa dall'inventario"
+        )
     );
     ensure!(
         c.addresses.get(&item.node) == sys.addresses.get(&item.node),
-        "Indirizzo nodo cambiato, rileggere inventario"
+        tr(
+            "Node address changed; reload inventory",
+            "Indirizzo nodo cambiato, rileggere inventario"
+        )
     );
     ensure!(
         read(&["pveversion"])?.starts_with("pve-manager/9."),
-        "Supportato Proxmox VE 9.x"
+        tr("Proxmox VE 9.x required", "Supportato Proxmox VE 9.x")
     );
     if c.clustered && item.node != sys.local {
         let cfg = read(&["cat", "/etc/pve/corosync.conf"])?;
         ensure!(
             cfg == std::fs::read_to_string("/etc/pve/corosync.conf")?,
-            "Configurazione cluster diversa"
+            tr(
+                "Cluster configuration differs",
+                "Configurazione cluster diversa"
+            )
         );
         votes(
             &read(&["pvecm", "status"])?,
@@ -244,18 +285,18 @@ pub fn guard(sys: &System, item: &Item, ex: &Exclusions) -> Result<()> {
         let n = id.to_string();
         ensure!(
             read(&["pct", "status", &n])?.trim() == "status: running",
-            "CT {id} spento o migrato"
+            lf!("CT {id} stopped or migrated", "CT {id} spento o migrato")
         );
         let cfg = read(&["pct", "config", &n])?;
         ensure!(
             !cfg.lines()
                 .any(|s| s.starts_with("lock:") || s == "template: 1"),
-            "CT {id} bloccato o template"
+            lf!("CT {id} locked or template", "CT {id} bloccato o template")
         );
         if let Kind::Guest(ref expected) = item.kind {
             ensure!(
                 os(&sys.read(&item.node, item.ct, &["cat", "/etc/os-release"])?)? == *expected,
-                "Sistema operativo cambiato"
+                tr("Operating system changed", "Sistema operativo cambiato")
             );
         }
     }
@@ -274,14 +315,14 @@ pub fn discover(ex: &Exclusions) -> Result<Inventory> {
         let v = line.split('\t').collect::<Vec<_>>();
         ensure!(
             v.len() == 5 && c.nodes.contains_key(v[0]),
-            "Inventario LXC incoerente"
+            tr("Inconsistent LXC inventory", "Inventario LXC incoerente")
         );
         let id = v[1].parse::<u32>()?;
         ensure!(
             guests
                 .insert(id, v.iter().map(|s| s.to_string()).collect::<Vec<_>>())
                 .is_none(),
-            "ID LXC duplicato"
+            tr("Duplicate LXC ID", "ID LXC duplicato")
         );
     }
     for (node, online) in &c.nodes {
@@ -305,9 +346,9 @@ pub fn discover(ex: &Exclusions) -> Result<Inventory> {
             if skip || v[3] != "running" || v[4] == "1" || item.excluded(ex) {
                 item.problem = Some(
                     if v[3] != "running" || v[4] == "1" {
-                        "Non attivo / template"
+                        tr("Not running / template", "Non attivo / template")
                     } else {
-                        "Rileggere con R"
+                        tr("Reload with R", "Rileggere con R")
                     }
                     .into(),
                 );
@@ -320,7 +361,7 @@ pub fn discover(ex: &Exclusions) -> Result<Inventory> {
             {
                 Ok(os) => {
                     if !matches!(os.as_str(), "debian" | "ubuntu" | "alpine") {
-                        item.problem = Some("OS non supportato".into())
+                        item.problem = Some(tr("Unsupported OS", "OS non supportato").into())
                     }
                     item.kind = Kind::Guest(os)
                 }
@@ -343,7 +384,7 @@ pub fn discover(ex: &Exclusions) -> Result<Inventory> {
                             .filter(|s| s.project == project && s.service == service)
                             .collect();
                         let problem = if group.len() != 1 {
-                            Some("Più istanze".into())
+                            Some(tr("Multiple instances", "Più istanze").into())
                         } else {
                             group[0].problem()
                         };
@@ -356,7 +397,12 @@ pub fn discover(ex: &Exclusions) -> Result<Inventory> {
                         });
                     }
                 }
-                Err(e) => item.problem = Some(format!("Docker non verificabile · {e:#}")),
+                Err(e) => {
+                    item.problem = Some(lf!(
+                        "Unable to verify Docker · {e:#}",
+                        "Docker non verificabile · {e:#}"
+                    ))
+                }
             }
             items.push(item);
             items.extend(services);

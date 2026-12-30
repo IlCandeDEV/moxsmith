@@ -1,5 +1,6 @@
 //! A reviewed job contains identifiers and fingerprints, never shell commands.
 //! A systemd transient unit runs the entire job outside the terminal session.
+use crate::locale::{lf, tr};
 use crate::{
     engine::{self, Step},
     inventory,
@@ -34,13 +35,13 @@ fn execute<T>(
     mut report: impl FnMut(usize, &T, &str) -> Result<()>,
 ) -> Result<()> {
     for (i, entry) in entries.iter().enumerate() {
-        report(i, entry, "IN CORSO")?;
+        report(i, entry, tr("RUNNING", "IN CORSO"))?;
         match run(entry) {
             Ok(message) => report(i, entry, &format!("OK · {message}"))?,
             Err(err) => {
-                report(i, entry, &format!("ERRORE · {err:#}"))?;
+                report(i, entry, &lf!("ERROR · {err:#}", "ERRORE · {err:#}"))?;
                 for (j, other) in entries.iter().enumerate().skip(i + 1) {
-                    report(j, other, "SALTATO")?;
+                    report(j, other, tr("SKIPPED", "SALTATO"))?;
                 }
                 return Err(err);
             }
@@ -57,18 +58,27 @@ pub fn launch(steps: &[Step]) -> Result<u64> {
     for s in steps.iter().filter(|s| s.changed) {
         plan.push_str(&format!("{}\t{}\t{}\n", s.node, s.key, s.fingerprint()));
     }
-    ensure!(!plan.is_empty(), "Nessun aggiornamento disponibile");
+    ensure!(
+        !plan.is_empty(),
+        tr("No updates available", "Nessun aggiornamento disponibile")
+    );
     let mut f = storage::new_file(&log(id))?;
     let mut job = storage::new_file(&format!("{STATE}/{id}.plan"))?;
     job.write_all(plan.as_bytes())?;
     job.sync_all()?;
     drop(job);
     let path = std::env::current_exe()?;
-    let path = path.to_str().context("Percorso eseguibile non UTF-8")?;
-    ensure!(!path.contains('%'), "Percorso non supportato");
-    event(&mut f, "CONFERMATO")?;
+    let path = path.to_str().context(tr(
+        "Executable path is not UTF-8",
+        "Percorso eseguibile non UTF-8",
+    ))?;
+    ensure!(
+        !path.contains('%'),
+        tr("Unsupported path", "Percorso non supportato")
+    );
+    event(&mut f, tr("CONFIRMED", "CONFERMATO"))?;
     for s in steps.iter().filter(|s| s.changed) {
-        event(&mut f, &format!("PIANO · {}", s.line()))?
+        event(&mut f, &lf!("PLAN · {}", "PIANO · {}", s.line()))?
     }
     if let Err(e) = local(&[
         "systemd-run",
@@ -83,10 +93,16 @@ pub fn launch(steps: &[Step]) -> Result<u64> {
     ]) {
         event(
             &mut f,
-            &format!("STOP · avvio fallito o job già attivo · {e:#}"),
+            &lf!(
+                "STOP · launch failed or job already running · {e:#}",
+                "STOP · avvio fallito o job già attivo · {e:#}"
+            ),
         )?;
         let _ = fs::remove_file(format!("{STATE}/{id}.plan"));
-        bail!("Avvio job fallito. Controllare systemctl status moxsmith-job")
+        bail!(tr(
+            "Job launch failed. Check systemctl status moxsmith-job",
+            "Avvio job fallito. Controllare systemctl status moxsmith-job"
+        ))
     }
     Ok(id)
 }
@@ -99,15 +115,20 @@ pub fn exclusive_lock() -> Result<File> {
         .mode(0o600)
         .write(true)
         .open(format!("{STATE}/job.lock"))?;
-    lock.try_lock()
-        .context("Job o aggiornamento Moxsmith già attivo")?;
+    lock.try_lock().context(tr(
+        "Job or Moxsmith update already active",
+        "Job o aggiornamento Moxsmith già attivo",
+    ))?;
     Ok(lock)
 }
 
 fn run(id: u64, log: &mut File) -> Result<()> {
     let _lock = exclusive_lock()?;
     let path = format!("{STATE}/{id}.plan");
-    ensure!(now().abs_diff(id) < 300, "Conferma scaduta");
+    ensure!(
+        now().abs_diff(id) < 300,
+        tr("Confirmation expired", "Conferma scaduta")
+    );
     let text = fs::read_to_string(&path)?;
     storage::atomic(STATE, "latest", &id.to_string())?;
     fs::remove_file(path)?;
@@ -115,11 +136,14 @@ fn run(id: u64, log: &mut File) -> Result<()> {
         .lines()
         .map(|line| {
             let v: Vec<_> = line.split('\t').collect();
-            ensure!(v.len() == 3 && v[2].len() == 64, "Manifest non valido");
+            ensure!(
+                v.len() == 3 && v[2].len() == 64,
+                tr("Invalid manifest", "Manifest non valido")
+            );
             Ok((v[0], v[1], v[2]))
         })
         .collect::<Result<_>>()?;
-    ensure!(!rows.is_empty(), "Manifest vuoto");
+    ensure!(!rows.is_empty(), tr("Empty manifest", "Manifest vuoto"));
     let inv = inventory::discover(&storage::load()?)?;
     execute(
         &rows,
@@ -128,7 +152,10 @@ fn run(id: u64, log: &mut File) -> Result<()> {
                 .items
                 .iter()
                 .find(|i| i.node == node && i.key() == key)
-                .context("Risorsa migrata, spenta o scomparsa")?;
+                .context(tr(
+                    "Resource migrated, stopped or disappeared",
+                    "Risorsa migrata, spenta o scomparsa",
+                ))?;
             engine::apply(&inv.sys, item, hash)
         },
         |i, (_, key, _), result| {
@@ -143,7 +170,10 @@ pub fn worker(id: u64) -> Result<()> {
     let mut f = OpenOptions::new().append(true).open(log(id))?;
     let result = run(id, &mut f);
     match &result {
-        Ok(()) => event(&mut f, "FINE · verifiche completate")?,
+        Ok(()) => event(
+            &mut f,
+            tr("DONE · checks completed", "FINE · verifiche completate"),
+        )?,
         Err(e) => event(&mut f, &format!("STOP · {e:#}"))?,
     }
     result
@@ -151,7 +181,7 @@ pub fn worker(id: u64) -> Result<()> {
 
 pub fn latest() -> Result<u64> {
     Ok(fs::read_to_string(format!("{STATE}/latest"))
-        .context("Nessuna esecuzione registrata")?
+        .context(tr("No recorded runs", "Nessuna esecuzione registrata"))?
         .trim()
         .parse()?)
 }
@@ -169,9 +199,10 @@ pub fn status(id: u64) -> Result<String> {
         if !matches!(s.trim(), "active" | "activating" | "deactivating") {
             text = fs::read_to_string(log(id))?;
             if !finished(&text) {
-                text.push_str(
+                text.push_str(tr(
+                    "STOP · job missing, outcome uncertain. Check journalctl -u moxsmith-job\n",
                     "STOP · job assente, esito incerto. Verificare journalctl -u moxsmith-job\n",
-                );
+                ));
             }
         }
     }
@@ -179,7 +210,10 @@ pub fn status(id: u64) -> Result<String> {
 }
 pub fn finished(text: &str) -> bool {
     text.lines().last().is_some_and(|s| {
-        s.contains("  FINE ·") || s.contains("  STOP ·") || s.starts_with("STOP ·")
+        s.contains("  DONE ·")
+            || s.contains("  FINE ·")
+            || s.contains("  STOP ·")
+            || s.starts_with("STOP ·")
     })
 }
 
@@ -204,8 +238,10 @@ mod tests {
         );
         assert!(err.is_err());
         assert_eq!(started, [1, 2]);
-        assert_eq!(result.last().unwrap(), "SALTATO");
-        assert!(!finished("123  IN CORSO"));
+        assert_eq!(result.last().unwrap(), "SKIPPED");
+        assert!(!finished("123  RUNNING"));
+        assert!(finished("123  DONE · checks completed"));
+        assert!(finished("123  FINE · verifiche completate"));
         assert!(finished("123  STOP · health\n"));
     }
 }

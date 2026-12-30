@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use crate::{
     inventory::{Item, Kind},
     system::{System, json, safe_name},
@@ -47,15 +48,15 @@ impl Container {
     pub fn problem(&self) -> Option<String> {
         let reason =
             if self.status != "running" || !matches!(self.health.as_str(), "healthy" | "none") {
-                "Non pronto"
+                tr("Not ready", "Non pronto")
             } else if self.oneoff {
                 "One-off"
             } else if self.image.contains('@') {
-                "Digest fissato"
+                tr("Pinned digest", "Digest fissato")
             } else if !path(&self.dir) || !self.files.split(',').all(path) || self.hash.is_empty() {
-                "Contesto incompleto"
+                tr("Incomplete context", "Contesto incompleto")
             } else if !self.env_file.is_empty() && !self.env_file.split(',').all(path) {
-                "Env non riproducibile"
+                tr("Environment cannot be reproduced", "Env non riproducibile")
             } else {
                 return None;
             };
@@ -105,7 +106,7 @@ fn parse(raw: &str) -> Result<Vec<Container>> {
             let v = line.split('\t').collect::<Vec<_>>();
             ensure!(
                 v.len() == 12 && safe_name(v[0]) && safe_name(v[1]) && digest(v[10]),
-                "Etichette Docker non valide"
+                tr("Invalid Docker labels", "Etichette Docker non valide")
             );
             Ok(Container {
                 project: v[0].into(),
@@ -126,19 +127,27 @@ fn parse(raw: &str) -> Result<Vec<Container>> {
 }
 
 pub fn list(sys: &System, item: &Item) -> Result<Vec<Container>> {
-    ensure!(item.ct.is_some(), "Docker solo negli LXC");
+    ensure!(
+        item.ct.is_some(),
+        tr("Docker only in LXC", "Docker solo negli LXC")
+    );
     parse(&sys.read(&item.node, item.ct, &["sh", "-c", INSPECT])?)
 }
 
 fn find(sys: &System, item: &Item) -> Result<Container> {
     let Kind::Compose(p, s) = &item.kind else {
-        bail!("Servizio mancante")
+        bail!(tr("Service missing", "Servizio mancante"))
     };
     let mut group = list(sys, item)?
         .into_iter()
         .filter(|c| c.project == *p && c.service == *s);
-    let c = group.next().context("Servizio scomparso")?;
-    ensure!(group.next().is_none(), "Servizio con più istanze");
+    let c = group
+        .next()
+        .context(tr("Service disappeared", "Servizio scomparso"))?;
+    ensure!(
+        group.next().is_none(),
+        tr("Service has multiple instances", "Servizio con più istanze")
+    );
     if let Some(reason) = c.problem() {
         bail!("{reason}")
     }
@@ -155,24 +164,33 @@ fn resolved(data: &str, service: &str) -> Result<String> {
         row($v->{image});"#,
         &[service],
     )
-    .context("Servizio non supportato (build, profilo, pull_policy o immagine)")?;
+    .context(tr(
+        "Unsupported service (build, profile, pull_policy or image)",
+        "Servizio non supportato (build, profilo, pull_policy o immagine)",
+    ))?;
     Ok(s.trim().to_owned())
 }
 
 fn check_config(sys: &System, item: &Item, c: &Container) -> Result<()> {
     let run = |args: &[&str]| sys.read(&item.node, item.ct, &c.cmd(args));
-    run(&["config", "--quiet"]).context("Validazione Compose")?;
+    run(&["config", "--quiet"]).context(tr("Compose validation", "Validazione Compose"))?;
     let hash = run(&["config", &format!("--hash={}", c.service)])?;
     ensure!(
         hash.lines().any(|line| line
             .split_whitespace()
             .eq([c.service.as_str(), c.hash.as_str()])),
-        "Hash Compose diverso dal container in esecuzione"
+        tr(
+            "Compose hash differs from running container",
+            "Hash Compose diverso dal container in esecuzione"
+        )
     );
     let config = run(&["config", "--format", "json", &c.service])?;
     ensure!(
         resolved(&config, &c.service)? == c.image,
-        "Immagine diversa dalla configurazione attiva"
+        tr(
+            "Image differs from active configuration",
+            "Immagine diversa dalla configurazione attiva"
+        )
     );
     Ok(())
 }
@@ -195,7 +213,7 @@ fn matches_image(sys: &System, item: &Item, reference: &str, expected: &str) -> 
         .any(|v| v.rsplit_once('@').is_some_and(|(_, d)| d == expected)))
 }
 
-pub fn check(sys: &System, item: &Item) -> Result<(String, String, bool)> {
+pub fn check(sys: &System, item: &Item) -> Result<(String, String, String, bool)> {
     let c = find(sys, item)?;
     check_config(sys, item, &c)?;
     let config = sys.read(
@@ -210,12 +228,23 @@ pub fn check(sys: &System, item: &Item) -> Result<(String, String, bool)> {
         ]),
     )?;
     let image = resolved(&config, &c.service)?;
-    let (_, expected) = image
-        .rsplit_once('@')
-        .context("Registry senza digest verificabile")?;
-    ensure!(digest(expected), "Digest non valido");
+    let (_, expected) = image.rsplit_once('@').context(tr(
+        "Registry has no verifiable digest",
+        "Registry senza digest verificabile",
+    ))?;
+    ensure!(digest(expected), tr("Invalid digest", "Digest non valido"));
     let changed = !matches_image(sys, item, &c.image_id, expected)?;
     let detail = format!(
+        "{} · {} · {}",
+        c.image,
+        &expected[..19],
+        if c.health == "none" {
+            "verify running state"
+        } else {
+            "healthcheck"
+        }
+    );
+    let detail_it = format!(
         "{} · {} · {}",
         c.image,
         &expected[..19],
@@ -227,6 +256,7 @@ pub fn check(sys: &System, item: &Item) -> Result<(String, String, bool)> {
     );
     Ok((
         detail,
+        detail_it,
         format!("{} {} {} {}", expected, c.id, c.hash, c.image),
         changed,
     ))
@@ -239,10 +269,13 @@ pub fn update(
     guard: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let c = find(sys, item)?;
-    let expected = proof.split_whitespace().next().context("Digest mancante")?;
+    let expected = proof
+        .split_whitespace()
+        .next()
+        .context(tr("Digest missing", "Digest mancante"))?;
     ensure!(
         proof == format!("{} {} {} {}", expected, c.id, c.hash, c.image) && digest(expected),
-        "Servizio modificato"
+        tr("Service changed", "Servizio modificato")
     );
     sys.apply(
         &item.node,
@@ -252,12 +285,18 @@ pub fn update(
     .context("Pull")?;
     ensure!(
         matches_image(sys, item, &c.image, expected)?,
-        "Digest diverso dal piano, nessuna ricreazione"
+        tr(
+            "Digest differs from plan; no recreation",
+            "Digest diverso dal piano, nessuna ricreazione"
+        )
     );
     guard()?;
     ensure!(
         find(sys, item)?.id == c.id,
-        "Il container è cambiato durante il pull"
+        tr(
+            "Container changed during pull",
+            "Il container è cambiato durante il pull"
+        )
     );
     check_config(sys, item, &c)?;
     sys.apply(
@@ -276,12 +315,18 @@ pub fn update(
             &c.service,
         ]),
     )
-    .context("Ricreazione o healthcheck Compose")?;
+    .context(tr(
+        "Compose recreation or health check",
+        "Ricreazione o healthcheck Compose",
+    ))?;
     std::thread::sleep(std::time::Duration::from_secs(3));
     let after = find(sys, item)?;
     ensure!(
         matches_image(sys, item, &after.image_id, expected)? && after.hash == c.hash,
-        "Verifica immagine o configurazione fallita"
+        tr(
+            "Image or configuration verification failed",
+            "Verifica immagine o configurazione fallita"
+        )
     );
     Ok(())
 }

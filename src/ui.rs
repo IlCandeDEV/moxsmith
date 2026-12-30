@@ -1,3 +1,4 @@
+use crate::locale::{self, Language, lf, tr};
 use crate::{
     engine::{self, Selection, Step},
     inventory::{self, Inventory, Kind},
@@ -88,7 +89,7 @@ impl Picker {
         } else {
             inventory::discover(&ex)?
         };
-        ensure!(!inv.items.is_empty(), "Nessuna risorsa");
+        ensure!(!inv.items.is_empty(), tr("No resources", "Nessuna risorsa"));
         Ok(Self {
             inv,
             ex,
@@ -112,11 +113,11 @@ impl Picker {
                 let excluded = item.excluded(&self.ex);
                 let on = self.selected.contains(&key);
                 let (mark, color, state) = if excluded {
-                    ("[-]", Color::Yellow, "Escluso")
+                    ("[-]", Color::Yellow, tr("Excluded", "Escluso"))
                 } else if item.problem.is_some() {
-                    ("[!]", Color::Yellow, "Bloccato")
+                    ("[!]", Color::Yellow, tr("Blocked", "Bloccato"))
                 } else if on {
-                    ("[x]", Color::Green, "Selezionato")
+                    ("[x]", Color::Green, tr("Selected", "Selezionato"))
                 } else {
                     ("[ ]", LOW, "")
                 };
@@ -154,12 +155,13 @@ impl Picker {
         let i = self.focus.selected().unwrap_or_default();
         let item = &self.inv.items[i];
         let reason = if item.excluded(&self.ex) {
-            "Escluso"
+            tr("Excluded", "Escluso")
         } else {
-            item.problem.as_deref().unwrap_or("Pronto")
+            item.problem.as_deref().unwrap_or(tr("Ready", "Pronto"))
         };
         let info = if self.notice.is_empty() {
-            format!(
+            lf!(
+                "{} selected · {} · {} · {reason}",
                 "{} scelte · {} · {} · {reason}",
                 self.selected.len(),
                 item.key(),
@@ -171,8 +173,16 @@ impl Picker {
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(info).fg(Color::Yellow),
-                "↑↓ Muovi  Spazio Seleziona  A Tutti  D Docker  X Escludi/riattiva".into(),
-                "P Dry-run  Invio Aggiorna indici e prepara  R Rileggi  Q Esci".into(),
+                tr(
+                    "↑↓ Move  Space Select  A All  D Docker  X Exclude/enable",
+                    "↑↓ Muovi  Spazio Seleziona  A Tutti  D Docker  X Escludi/riattiva",
+                )
+                .into(),
+                tr(
+                    "G Settings  P Dry-run  Enter Refresh & review  R Reload  Q Quit",
+                    "G Impostazioni  P Dry-run  Invio Indici+riepilogo  R Rileggi  Q Esci",
+                )
+                .into(),
             ]),
             footer,
         )
@@ -200,7 +210,13 @@ impl Picker {
         let key = item.key();
         let mut next = self.ex.clone();
         if !next.remove(&key) {
-            ensure!(!item.excluded(&self.ex), "Riattivare prima il nodo o il CT");
+            ensure!(
+                !item.excluded(&self.ex),
+                tr(
+                    "Enable the node or CT first",
+                    "Riattivare prima il nodo o il CT"
+                )
+            );
             next.insert(key.clone());
         }
         if !self.demo {
@@ -214,9 +230,12 @@ impl Picker {
                 .any(|r| k == &r.key() && !r.excluded(&self.ex))
         });
         self.notice = if self.ex.contains(&key) {
-            format!("Escluso · {key}")
+            lf!("Excluded · {key}", "Escluso · {key}")
         } else {
-            format!("Riattivato · {key} · R per rileggere i servizi")
+            lf!(
+                "Enabled · {key} · R to reload services",
+                "Riattivato · {key} · R per rileggere i servizi"
+            )
         };
         Ok(())
     }
@@ -235,11 +254,15 @@ fn display(
         let lines: Vec<Line> = lines
             .iter()
             .map(|s| {
-                let color = if s.contains("STOP") || s.contains("ERRORE") {
+                let color = if s.contains("STOP") || s.contains("ERRORE") || s.contains("ERROR") {
                     Color::Red
-                } else if s.contains("SALTATO") || s.contains("Invariato") {
+                } else if s.contains("SALTATO")
+                    || s.contains("SKIPPED")
+                    || s.contains("Invariato")
+                    || s.contains("Unchanged")
+                {
                     Color::Yellow
-                } else if s.contains("FINE") || s.contains("· OK") {
+                } else if s.contains("FINE") || s.contains("DONE") || s.contains("· OK") {
                     Color::Green
                 } else {
                     Color::Reset
@@ -255,7 +278,12 @@ fn display(
         *offset = (*offset).min(max);
         f.render_widget(p.scroll((*offset, 0)), body);
         let hint = if max > 0 {
-            format!("↑↓ Scorri · {}/{}   ", *offset + 1, max + 1)
+            lf!(
+                "↑↓ Scroll · {}/{}   ",
+                "↑↓ Scorri · {}/{}   ",
+                *offset + 1,
+                max + 1
+            )
         } else {
             String::new()
         };
@@ -294,9 +322,19 @@ fn follow(t: &mut DefaultTerminal, id: u64) -> Result<()> {
         display(
             t,
             false,
-            &format!("Job {id} · {}", if done { "Esito" } else { "Esecuzione" }),
+            &format!(
+                "Job {id} · {}",
+                if done {
+                    tr("Result", "Esito")
+                } else {
+                    tr("Running", "Esecuzione")
+                }
+            ),
             &lines,
-            "Q Chiudi vista · il job continua · moxsmith --status",
+            tr(
+                "Q Close view · job continues · moxsmith --status",
+                "Q Chiudi vista · il job continua · moxsmith --status",
+            ),
             &mut off,
         )?;
         if event::poll(Duration::from_millis(800))? {
@@ -314,12 +352,12 @@ fn review(t: &mut DefaultTerminal, demo: bool, steps: &[Step], dry: bool) -> Res
     let total = steps.iter().filter(|s| s.changed).count();
     let mut lines: Vec<_> = steps.iter().map(Step::line).collect();
     lines.push(String::new());
-    lines.push("Possibile interruzione dei servizi. Nessun riavvio automatico dei nodi. Stop al primo errore.".into());
+    lines.push(tr("Services may be interrupted. No automatic node reboots. Stop on first error.", "Possibile interruzione dei servizi. Nessun riavvio automatico dei nodi. Stop al primo errore.").into());
     let can_apply = !dry && total > 0;
     let heading = if dry {
-        "Dry-run · indici locali"
+        tr("Dry-run · local indexes", "Dry-run · indici locali")
     } else {
-        "Riepilogo"
+        tr("Review", "Riepilogo")
     };
     let mut off = 0;
     // Discard input buffered while preparing the plan, before confirmation.
@@ -328,16 +366,25 @@ fn review(t: &mut DefaultTerminal, demo: bool, steps: &[Step], dry: bool) -> Res
     }
     loop {
         let prompt = if !can_apply {
-            "Esc Indietro · Q Esci"
+            tr("Esc Back · Q Quit", "Esc Indietro · Q Esci")
         } else if demo {
-            "S Simula · E Prova errore · Esc Indietro"
+            tr(
+                "S Simulate · E Test failure · Esc Back",
+                "S Simula · E Prova errore · Esc Indietro",
+            )
         } else {
-            "S Conferma ed esegui · Esc Indietro · Q Esci"
+            tr(
+                "S Confirm and run · Esc Back · Q Quit",
+                "S Conferma ed esegui · Esc Indietro · Q Esci",
+            )
         };
         display(
             t,
             demo,
-            &format!("{heading} · {total} modifiche"),
+            &lf!(
+                "{heading} · {total} changes",
+                "{heading} · {total} modifiche"
+            ),
             &lines,
             prompt,
             &mut off,
@@ -361,24 +408,30 @@ fn review(t: &mut DefaultTerminal, demo: bool, steps: &[Step], dry: bool) -> Res
                             "{} · {}",
                             s.key,
                             if !fail {
-                                "OK · verifica superata"
+                                tr("OK · check passed", "OK · verifica superata")
                             } else if i == 0 {
-                                "ERRORE · healthcheck"
+                                tr("ERROR · health check", "ERRORE · healthcheck")
                             } else {
-                                "SALTATO"
+                                tr("SKIPPED", "SALTATO")
                             }
                         )
                     })
                     .collect();
-                lines.push("Simulazione conclusa. Nessuna modifica.".into());
+                lines.push(
+                    tr(
+                        "Simulation complete. No changes made.",
+                        "Simulazione conclusa. Nessuna modifica.",
+                    )
+                    .into(),
+                );
                 off = 0;
                 loop {
                     display(
                         t,
                         true,
-                        "Esito simulato",
+                        tr("Simulated result", "Esito simulato"),
                         &lines,
-                        "Esc Indietro · Q Esci",
+                        tr("Esc Back · Q Quit", "Esc Indietro · Q Esci"),
                         &mut off,
                     )?;
                     match read_key()? {
@@ -393,12 +446,91 @@ fn review(t: &mut DefaultTerminal, demo: bool, steps: &[Step], dry: bool) -> Res
     }
 }
 
+const LANGUAGES: [Language; 2] = [Language::English, Language::Italian];
+
+fn render_settings(f: &mut Frame, demo: bool, focus: &mut ListState, notice: &str) {
+    let (body, footer) = title(f, tr("Settings", "Impostazioni"), demo);
+    let [label, choices, note] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Min(0),
+    ])
+    .areas(body);
+    f.render_widget(Paragraph::new(tr("Language", "Lingua")).fg(BLUE), label);
+    let rows = LANGUAGES
+        .into_iter()
+        .zip(["English", "Italiano"])
+        .map(|(language, name)| {
+            let active = locale::current() == language;
+            let mark = if active { "[x]" } else { "[ ]" };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    mark,
+                    Style::new().fg(if active { Color::Green } else { LOW }),
+                ),
+                Span::raw(format!(" {name}")),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    f.render_stateful_widget(
+        List::new(rows)
+            .highlight_symbol("› ")
+            .highlight_style(Style::new().reversed()),
+        choices,
+        focus,
+    );
+    f.render_widget(
+        Paragraph::new(notice)
+            .fg(Color::Yellow)
+            .wrap(Wrap { trim: false }),
+        note,
+    );
+    f.render_widget(
+        Paragraph::new(tr(
+            "↑↓ Choose  Enter Save  Esc Back",
+            "↑↓ Scegli  Invio Salva  Esc Indietro",
+        ))
+        .fg(BLUE)
+        .wrap(Wrap { trim: true }),
+        footer,
+    );
+}
+
+fn settings(t: &mut DefaultTerminal, demo: bool) -> Result<bool> {
+    let initial = locale::current();
+    let mut focus =
+        ListState::default().with_selected(Some(usize::from(initial == Language::Italian)));
+    let mut notice = String::new();
+    loop {
+        t.draw(|f| render_settings(f, demo, &mut focus, &notice))?;
+        match read_key()? {
+            KeyCode::Up | KeyCode::Char('k') => focus.select(Some(0)),
+            KeyCode::Down | KeyCode::Char('j') => focus.select(Some(1)),
+            KeyCode::Esc | KeyCode::Char('q') => return Ok(false),
+            KeyCode::Enter => {
+                let selected = LANGUAGES[focus.selected().unwrap_or_default()];
+                // Demo mode must never touch host settings.
+                if !demo && let Err(e) = locale::save(selected) {
+                    notice = lf!("Unable to save: {e:#}", "Impossibile salvare: {e:#}");
+                    continue;
+                }
+                locale::set(selected);
+                return Ok(selected != initial);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
     message(
         t,
         demo,
-        "Inventario",
-        "Rilevamento nodi, LXC e servizi Compose…",
+        tr("Inventory", "Inventario"),
+        tr(
+            "Discovering nodes, LXC and Compose services…",
+            "Rilevamento nodi, LXC e servizi Compose…",
+        ),
     )?;
     let mut p = Picker::new(demo)?;
     p.notice = notice;
@@ -421,9 +553,70 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
                     p.notice = format!("{e:#}")
                 }
             }
+            KeyCode::Char('g' | 'G') | KeyCode::F(2) => {
+                if settings(t, demo)? {
+                    if !demo {
+                        // Re-read human-readable discovery reasons in the new language.
+                        // Keep only selections that remain eligible; never alter a confirmed plan.
+                        let key = p.inv.items[i].key();
+                        message(
+                            t,
+                            false,
+                            tr("Inventory", "Inventario"),
+                            tr("Refreshing…", "Aggiornamento…"),
+                        )?;
+                        match Picker::new(false) {
+                            Ok(mut next) => {
+                                next.selected = p
+                                    .selected
+                                    .iter()
+                                    .filter(|k| {
+                                        next.inv.items.iter().any(|r| {
+                                            r.key() == **k
+                                                && r.problem.is_none()
+                                                && !r.excluded(&next.ex)
+                                        })
+                                    })
+                                    .cloned()
+                                    .collect();
+                                next.focus.select(Some(
+                                    next.inv
+                                        .items
+                                        .iter()
+                                        .position(|r| r.key() == key)
+                                        .unwrap_or_default(),
+                                ));
+                                p = next;
+                            }
+                            Err(e) => {
+                                p.selected.clear();
+                                p.notice = lf!(
+                                    "Language saved; reload failed: {e:#}",
+                                    "Lingua salvata; rilettura fallita: {e:#}"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    p.notice = if demo {
+                        tr(
+                            "Language changed (demo only)",
+                            "Lingua cambiata (solo demo)",
+                        )
+                    } else {
+                        tr("Language saved", "Lingua salvata")
+                    }
+                    .into();
+                }
+            }
             KeyCode::Char('r' | 'R') => {
                 if !demo {
-                    message(t, false, "Inventario", "Aggiornamento…")?;
+                    message(
+                        t,
+                        false,
+                        tr("Inventory", "Inventario"),
+                        tr("Refreshing…", "Aggiornamento…"),
+                    )?;
                     p = Picker::new(false)?;
                 }
             }
@@ -435,7 +628,11 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
             }
             KeyCode::Enter | KeyCode::Char('p' | 'P') => {
                 if p.selected.is_empty() {
-                    p.notice = "Seleziona almeno una risorsa".into();
+                    p.notice = tr(
+                        "Select at least one resource",
+                        "Seleziona almeno una risorsa",
+                    )
+                    .into();
                     continue;
                 }
                 let dry = k != KeyCode::Enter;
@@ -443,8 +640,12 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
                     let _ = message(
                         t,
                         demo,
-                        if dry { "Dry-run" } else { "Preparazione" },
-                        &format!("Verifica di {key}…"),
+                        if dry {
+                            "Dry-run"
+                        } else {
+                            tr("Preparing", "Preparazione")
+                        },
+                        &lf!("Checking {key}…", "Verifica di {key}…"),
                     );
                 });
                 match result {
@@ -459,9 +660,9 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
                             display(
                                 t,
                                 demo,
-                                "Piano bloccato",
+                                tr("Plan blocked", "Piano bloccato"),
                                 &[format!("{err:#}")],
-                                "Esc Indietro · Q Esci",
+                                tr("Esc Back · Q Quit", "Esc Indietro · Q Esci"),
                                 &mut off,
                             )?;
                             match read_key()? {
@@ -480,7 +681,10 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
 pub fn start(demo: bool) -> Result<()> {
     ensure!(
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-        "Serve un terminale interattivo. Per output testo usare --dry-run"
+        tr(
+            "An interactive terminal is required. Use --dry-run for text output",
+            "Serve un terminale interattivo. Per output testo usare --dry-run"
+        )
     );
     let mut terminal = ratatui::init();
     let result = startup(&mut terminal, demo);
@@ -494,10 +698,15 @@ pub fn start(demo: bool) -> Result<()> {
 fn startup(t: &mut DefaultTerminal, demo: bool) -> Result<Option<update::Version>> {
     let mut notice = String::new();
     if !demo {
-        message(t, false, "Moxsmith", "Controllo aggiornamenti…")?;
+        message(
+            t,
+            false,
+            "Moxsmith",
+            tr("Checking for updates…", "Controllo aggiornamenti…"),
+        )?;
         match update::check() {
             Ok(Some(version)) => {
-                let lines = [format!("Versione installata: {}", env!("CARGO_PKG_VERSION")), format!("Nuova versione: {version}"), String::new(), "Scarica il pacchetto .deb ufficiale, verifica SHA-256 e avvia APT. Nessun aggiornamento del cluster.".into()];
+                let lines = [lf!("Installed version: {}", "Versione installata: {}", env!("CARGO_PKG_VERSION")), lf!("New version: {version}", "Nuova versione: {version}"), String::new(), tr("Download the official .deb, verify SHA-256 and start APT. No cluster updates.", "Scarica il pacchetto .deb ufficiale, verifica SHA-256 e avvia APT. Nessun aggiornamento del cluster.").into()];
                 let mut off = 0;
                 while event::poll(Duration::ZERO)? {
                     event::read()?;
@@ -506,9 +715,15 @@ fn startup(t: &mut DefaultTerminal, demo: bool) -> Result<Option<update::Version
                     display(
                         t,
                         false,
-                        "Aggiornamento Moxsmith disponibile",
+                        tr(
+                            "Moxsmith update available",
+                            "Aggiornamento Moxsmith disponibile",
+                        ),
                         &lines,
-                        "U Aggiorna Moxsmith · Invio/Esc Continua · Q Esci",
+                        tr(
+                            "U Update Moxsmith · Enter/Esc Continue · Q Quit",
+                            "U Aggiorna Moxsmith · Invio/Esc Continua · Q Esci",
+                        ),
                         &mut off,
                     )?;
                     match read_key()? {
@@ -519,8 +734,20 @@ fn startup(t: &mut DefaultTerminal, demo: bool) -> Result<Option<update::Version
                     }
                 }
             }
-            Ok(None) => notice = format!("Moxsmith {} · aggiornato", env!("CARGO_PKG_VERSION")),
-            Err(_) => notice = "Controllo aggiornamenti non disponibile · puoi continuare".into(),
+            Ok(None) => {
+                notice = lf!(
+                    "Moxsmith {} · up to date",
+                    "Moxsmith {} · aggiornato",
+                    env!("CARGO_PKG_VERSION")
+                )
+            }
+            Err(_) => {
+                notice = tr(
+                    "Update check unavailable · you can continue",
+                    "Controllo aggiornamenti non disponibile · puoi continuare",
+                )
+                .into()
+            }
         }
     }
     run(t, demo, notice)?;
@@ -531,6 +758,40 @@ fn startup(t: &mut DefaultTerminal, demo: bool) -> Result<Option<update::Version
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+    #[test]
+    fn settings_and_inventory_follow_language() {
+        let mut picker = Picker::new(true).unwrap();
+        picker.select(true);
+        let selected = picker.selected.clone();
+        let mut t = Terminal::new(TestBackend::new(96, 20)).unwrap();
+        let mut focus = ListState::default().with_selected(Some(0));
+        for (language, heading, label, active) in [
+            (Language::English, "Settings", "Language", "[x] English"),
+            (Language::Italian, "Impostazioni", "Lingua", "[x] Italiano"),
+        ] {
+            locale::set(language);
+            t.draw(|f| render_settings(f, true, &mut focus, ""))
+                .unwrap();
+            let buf = t.backend().buffer();
+            let text = buf.content.iter().map(|c| c.symbol()).collect::<String>();
+            assert!(
+                text.contains(heading) && text.contains(label) && text.contains(active),
+                "{text}"
+            );
+            t.draw(|f| picker.render(f)).unwrap();
+            let text = t
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(text.contains(heading));
+            assert_eq!(picker.selected, selected);
+        }
+        locale::set(Language::English);
+    }
+
     #[test]
     fn selection_and_rendering() {
         let mut p = Picker::new(true).unwrap();

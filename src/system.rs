@@ -1,4 +1,5 @@
 //! All cluster I/O goes through this boundary. No user-controlled shell programs.
+use crate::locale::{lf, tr};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -42,7 +43,7 @@ fn output(args: &[&str], input: Option<&str>) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("Impossibile avviare {}", args[0]))?;
+        .with_context(|| lf!("Unable to start {}", "Impossibile avviare {}", args[0]))?;
     let writer = input.map(|data| {
         let mut pipe = child.stdin.take().unwrap();
         // Drain output concurrently, even for large cluster inventories.
@@ -54,28 +55,31 @@ fn output(args: &[&str], input: Option<&str>) -> Result<String> {
         // Never log raw Compose output, environment values or SSH command strings.
         let e = String::from_utf8_lossy(&out.stderr);
         let reason = if e.contains("Host key verification failed") {
-            "chiave SSH non verificata"
+            tr("SSH host key not verified", "chiave SSH non verificata")
         } else if e.contains("Permission denied") {
-            "permesso negato"
+            tr("permission denied", "permesso negato")
         } else if e.contains("Could not get lock") {
-            "gestore pacchetti occupato"
+            tr("package manager busy", "gestore pacchetti occupato")
         } else if e.contains("Packages need to be removed") {
-            "APT richiede rimozioni"
+            tr("APT requires removals", "APT richiede rimozioni")
         } else if e.contains("Could not resolve") {
-            "risoluzione DNS fallita"
+            tr("DNS resolution failed", "risoluzione DNS fallita")
         } else if out.status.code() == Some(124) {
             "timeout"
         } else if out.status.code() == Some(255) {
-            "SSH interrotto, verificare il nodo prima di riprovare"
+            tr(
+                "SSH disconnected; check the node before retrying",
+                "SSH interrotto, verificare il nodo prima di riprovare",
+            )
         } else {
-            "comando fallito"
+            tr("command failed", "comando fallito")
         };
         bail!("{}: {} ({})", args[0], reason, out.status)
     }
     if let Some(handle) = writer {
         handle
             .join()
-            .map_err(|_| anyhow::anyhow!("Errore lettura dati"))??;
+            .map_err(|_| anyhow::anyhow!(tr("Data read failed", "Errore lettura dati")))??;
     }
     Ok(String::from_utf8(out.stdout)?)
 }
@@ -87,14 +91,19 @@ sub row { for(@_) {die if !defined || ref || /[\x00-\x1f\x7f]/} print join("\t",
 
 pub fn json_records(data: &str, decode: &'static str, expr: &'static str) -> Result<String> {
     let program = format!("{PERL} my @records; {decode} for my $j (@records) {{ {expr} }}");
-    output(&["perl", "-MJSON::PP", "-e", &program], Some(data))
-        .context("Metadati Docker non riconosciuti")
+    output(&["perl", "-MJSON::PP", "-e", &program], Some(data)).context(tr(
+        "Unrecognized Docker metadata",
+        "Metadati Docker non riconosciuti",
+    ))
 }
 pub fn json(data: &str, expression: &'static str, args: &[&str]) -> Result<String> {
     let program = format!("{PERL} my $j = decode_json(do {{local $/; <STDIN>}}); {expression}");
     let mut cmd = vec!["perl", "-MJSON::PP", "-e", &program, "--"];
     cmd.extend(args);
-    output(&cmd, Some(data)).context("JSON non valido o formato non supportato")
+    output(&cmd, Some(data)).context(tr(
+        "Invalid JSON or unsupported format",
+        "JSON non valido o formato non supportato",
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -105,7 +114,10 @@ pub struct System {
 
 impl System {
     fn call(&self, node: &str, ct: Option<u32>, args: &[&str], apply: bool) -> Result<String> {
-        ensure!(safe_name(node), "Nome nodo non valido");
+        ensure!(
+            safe_name(node),
+            tr("Invalid node name", "Nome nodo non valido")
+        );
         let mut cmd = Vec::new();
         if apply {
             // No --pipe: even if inter-node SSH fails, the transaction keeps
@@ -174,7 +186,10 @@ impl System {
                 ct.map_or(String::new(), |id| format!("/CT {id}")),
                 args[0],
                 if apply {
-                    " · controllare journalctl -u moxsmith-step sul nodo"
+                    tr(
+                        " · check journalctl -u moxsmith-step on the node",
+                        " · controllare journalctl -u moxsmith-step sul nodo",
+                    )
                 } else {
                     ""
                 }

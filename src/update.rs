@@ -1,5 +1,6 @@
 //! Check only published releases of the repository selected at build time.
 //! No cluster data is submitted and the update is never installed silently.
+use crate::locale::{lf, tr};
 use crate::{jobs, system};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -18,11 +19,17 @@ pub struct Version([u32; 3]);
 impl Version {
     fn parse(s: &str) -> Result<Self> {
         let parts: Vec<_> = s.split('.').collect();
-        ensure!(parts.len() == 3, "Versione non supportata");
+        ensure!(
+            parts.len() == 3,
+            tr("Unsupported version", "Versione non supportata")
+        );
         let mut v = [0; 3];
         for (i, part) in parts.iter().enumerate() {
             v[i] = part.parse()?;
-            ensure!(v[i].to_string() == *part, "Versione non valida");
+            ensure!(
+                v[i].to_string() == *part,
+                tr("Invalid version", "Versione non valida")
+            );
         }
         Ok(Self(v))
     }
@@ -34,12 +41,14 @@ impl fmt::Display for Version {
 }
 
 fn repository() -> Result<&'static str> {
-    let repo = option_env!("MOXSMITH_RELEASE_REPOSITORY")
-        .context("Build senza repository di aggiornamento configurato")?;
+    let repo = option_env!("MOXSMITH_RELEASE_REPOSITORY").context(tr(
+        "Build has no update repository configured",
+        "Build senza repository di aggiornamento configurato",
+    ))?;
     let parts: Vec<_> = repo.split('/').collect();
     ensure!(
         parts.len() == 2 && parts.iter().all(|p| system::safe_name(p)),
-        "Repository non valido"
+        tr("Invalid repository", "Repository non valido")
     );
     Ok(repo)
 }
@@ -81,7 +90,11 @@ fn newer(current: &str, json: &str) -> Result<Option<Version>> {
         "die if ref($j) ne 'HASH' || $j->{draft} || $j->{prerelease}; row($j->{tag_name});",
         &[],
     )?;
-    let latest = Version::parse(tag.trim_end().strip_prefix('v').context("Tag non valido")?)?;
+    let latest = Version::parse(
+        tag.trim_end()
+            .strip_prefix('v')
+            .context(tr("Invalid tag", "Tag non valido"))?,
+    )?;
     Ok((latest > Version::parse(current)?).then_some(latest))
 }
 
@@ -98,14 +111,19 @@ pub fn check() -> Result<Option<Version>> {
 
 fn expected_digest(text: &str) -> Result<&str> {
     let mut lines = text.lines();
-    let line = lines.next().context("Checksum mancante")?;
-    ensure!(lines.next().is_none(), "Manifest checksum inatteso");
+    let line = lines
+        .next()
+        .context(tr("Checksum missing", "Checksum mancante"))?;
+    ensure!(
+        lines.next().is_none(),
+        tr("Unexpected checksum manifest", "Manifest checksum inatteso")
+    );
     let (hex, name) = line
         .split_once("  ")
-        .context("Formato checksum non valido")?;
+        .context(tr("Invalid checksum format", "Formato checksum non valido"))?;
     ensure!(
         name == PACKAGE && hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Checksum non valido"
+        tr("Invalid checksum", "Checksum non valido")
     );
     Ok(hex)
 }
@@ -120,11 +138,14 @@ impl Drop for Temp {
 pub fn install(version: Version) -> Result<()> {
     ensure!(
         version > Version::parse(env!("CARGO_PKG_VERSION"))?,
-        "Versione non più recente"
+        tr("Version is not newer", "Versione non più recente")
     );
     ensure!(
         std::env::current_exe()? == Path::new("/usr/bin/moxsmith"),
-        "Aggiornamento integrato disponibile solo per il pacchetto .deb ufficiale"
+        tr(
+            "Built-in update is available only for the official .deb package",
+            "Aggiornamento integrato disponibile solo per il pacchetto .deb ufficiale"
+        )
     );
     let status = system::local(&[
         "dpkg-query",
@@ -134,7 +155,10 @@ pub fn install(version: Version) -> Result<()> {
     ])?;
     ensure!(
         status.trim() == format!("installed {} amd64", env!("CARGO_PKG_VERSION")),
-        "Il pacchetto installato non coincide con questa versione"
+        tr(
+            "Installed package does not match this version",
+            "Il pacchetto installato non coincide con questa versione"
+        )
     );
     let _lock = jobs::exclusive_lock()?;
     let state = system::local(&[
@@ -146,11 +170,11 @@ pub fn install(version: Version) -> Result<()> {
     ])?;
     ensure!(
         matches!(state.trim(), "inactive" | "failed"),
-        "Un job Moxsmith è in corso"
+        tr("A Moxsmith job is active", "Un job Moxsmith è in corso")
     );
     ensure!(
         system::local(&["dpkg", "--audit"])?.trim().is_empty(),
-        "dpkg richiede manutenzione"
+        tr("dpkg requires maintenance", "dpkg richiede manutenzione")
     );
     let repo = repository()?;
     let base = format!("https://github.com/{repo}/releases/download/v{version}");
@@ -159,23 +183,37 @@ pub fn install(version: Version) -> Result<()> {
     ensure!(
         dir.strip_prefix("/var/tmp/moxsmith-update.")
             .is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_alphanumeric())),
-        "Directory temporanea non valida"
+        tr(
+            "Invalid temporary directory",
+            "Directory temporanea non valida"
+        )
     );
     let tmp = Temp(PathBuf::from(dir));
     let package = tmp.0.join(PACKAGE);
-    let path = package.to_str().context("Percorso non valido")?;
-    println!("Download di Moxsmith {version}…");
+    let path = package
+        .to_str()
+        .context(tr("Invalid path", "Percorso non valido"))?;
+    println!(
+        "{}",
+        lf!(
+            "Downloading Moxsmith {version}…",
+            "Download di Moxsmith {version}…"
+        )
+    );
     let checksum = curl(&format!("{base}/SHA256SUMS"), "15", "4096", None)?;
     let expected = expected_digest(&checksum)?;
     curl(&format!("{base}/{PACKAGE}"), "120", "67108864", Some(path))?;
     ensure!(
         fs::metadata(&package)?.len() <= MAX_PACKAGE,
-        "Pacchetto troppo grande"
+        tr("Package too large", "Pacchetto troppo grande")
     );
     let actual = format!("{:x}", Sha256::digest(fs::read(&package)?));
     ensure!(
         actual.eq_ignore_ascii_case(expected),
-        "Checksum SHA-256 non corrispondente"
+        tr(
+            "SHA-256 checksum mismatch",
+            "Checksum SHA-256 non corrispondente"
+        )
     );
     for (field, value) in [
         ("Package", "moxsmith".to_owned()),
@@ -185,16 +223,28 @@ pub fn install(version: Version) -> Result<()> {
         let actual = system::local(&["dpkg-deb", "-f", path, field])?;
         ensure!(
             actual.trim() == value,
-            "Metadati pacchetto non validi: {field}"
+            lf!(
+                "Invalid package metadata: {field}",
+                "Metadati pacchetto non validi: {field}"
+            )
         );
     }
-    println!("Checksum e metadati verificati. Controlla il riepilogo APT.");
+    println!(
+        "{}",
+        tr(
+            "Checksum and metadata verified. Review the APT summary.",
+            "Checksum e metadati verificati. Controlla il riepilogo APT."
+        )
+    );
     let status = Command::new("apt-get")
         .args(["install", "--only-upgrade", "--no-remove", path])
         .status()?;
     ensure!(
         status.success(),
-        "Installazione non riuscita; controllare APT prima di riprovare"
+        tr(
+            "Installation failed; check APT before retrying",
+            "Installazione non riuscita; controllare APT prima di riprovare"
+        )
     );
     let installed = system::local(&[
         "dpkg-query",
@@ -204,9 +254,18 @@ pub fn install(version: Version) -> Result<()> {
     ])?;
     ensure!(
         installed.trim() == format!("installed {version} amd64"),
-        "La nuova versione non risulta installata"
+        tr(
+            "The new version is not installed",
+            "La nuova versione non risulta installata"
+        )
     );
-    println!("Aggiornamento concluso. Riavvia moxsmith per usare la nuova versione.");
+    println!(
+        "{}",
+        tr(
+            "Update complete. Restart moxsmith to use the new version.",
+            "Aggiornamento concluso. Riavvia moxsmith per usare la nuova versione."
+        )
+    );
     Ok(())
 }
 

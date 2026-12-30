@@ -1,3 +1,4 @@
+use crate::locale::{lf, tr};
 use crate::{
     compose,
     inventory::{self, Inventory, Item, Kind},
@@ -13,6 +14,7 @@ pub struct Step {
     pub key: String,
     pub node: String,
     pub detail: String,
+    pub detail_it: String,
     pub proof: String,
     pub changed: bool,
 }
@@ -32,11 +34,11 @@ impl Step {
             self.node,
             self.key,
             if self.changed {
-                "Aggiorna"
+                tr("Update", "Aggiorna")
             } else {
-                "Invariato"
+                tr("Unchanged", "Invariato")
             },
-            self.detail
+            tr(&self.detail, &self.detail_it)
         )
     }
 }
@@ -49,30 +51,44 @@ fn simulate_apt(out: &str, host: bool) -> Result<Vec<String>> {
         let w = line.split_whitespace().collect::<Vec<_>>();
         ensure!(
             !line.starts_with("Remv ") && !line.starts_with("Purg "),
-            "APT propone rimozioni"
+            tr("APT proposes package removals", "APT propone rimozioni")
         );
         if line.starts_with("Inst ") {
-            let name = w.get(1).context("Nome pacchetto assente")?;
+            let name = w
+                .get(1)
+                .context(tr("Package name missing", "Nome pacchetto assente"))?;
             let version = line
                 .split_once('(')
                 .and_then(|(_, s)| s.split_whitespace().next())
-                .context("Versione assente")?;
+                .context(tr("Version missing", "Versione assente"))?;
             if host && matches!(*name, "pve-manager" | "proxmox-ve") {
-                ensure!(version.starts_with("9."), "Cambio major Proxmox bloccato")
+                ensure!(
+                    version.starts_with("9."),
+                    tr(
+                        "Proxmox major version change blocked",
+                        "Cambio major Proxmox bloccato"
+                    )
+                )
             }
             changes.push(format!("{name}={version}"));
         }
         if line.contains(" upgraded,") && line.contains(" newly installed,") {
             ensure!(
                 line.contains(" 0 to remove") && !line.contains(" downgraded"),
-                "APT propone rimozioni o downgrade"
+                tr(
+                    "APT proposes removals or downgrades",
+                    "APT propone rimozioni o downgrade"
+                )
             );
             count = Some(w[0].parse::<usize>()? + w[2].parse::<usize>()?);
         }
     }
     ensure!(
         count == Some(changes.len()),
-        "Riepilogo APT non riconosciuto o incompleto"
+        tr(
+            "Unrecognized or incomplete APT summary",
+            "Riepilogo APT non riconosciuto o incompleto"
+        )
     );
     Ok(changes)
 }
@@ -89,13 +105,16 @@ fn simulate_apk(out: &str) -> Result<Vec<String>> {
             ]
             .iter()
             .any(|v| line.contains(v)),
-            "Operazione APK non prevista"
+            tr("Unexpected APK operation", "Operazione APK non prevista")
         );
         changes.push(line.to_string());
     }
     ensure!(
         !changes.is_empty() || out.lines().any(|s| s.starts_with("OK:")),
-        "Simulazione APK non interpretabile"
+        tr(
+            "Cannot interpret APK simulation",
+            "Simulazione APK non interpretabile"
+        )
     );
     Ok(changes)
 }
@@ -110,7 +129,7 @@ fn health(sys: &System, item: &Item) -> Result<()> {
         read(&["systemctl", "is-active", "--quiet", "pve-cluster"])?;
         for service in ["pvedaemon", "pveproxy", "pvestatd"] {
             read(&["systemctl", "is-active", "--quiet", service])
-                .with_context(|| format!("{service} inattivo"))?;
+                .with_context(|| lf!("{service} inactive", "{service} inattivo"))?;
         }
     }
     if !matches!(item.kind, Kind::Compose(..)) {
@@ -119,7 +138,10 @@ fn health(sys: &System, item: &Item) -> Result<()> {
         } else {
             ensure!(
                 read(&["dpkg", "--audit"])?.trim().is_empty(),
-                "dpkg segnala pacchetti incompleti"
+                tr(
+                    "dpkg reports incomplete packages",
+                    "dpkg segnala pacchetti incompleti"
+                )
             )
         }
         if item.ct.is_some() {
@@ -133,7 +155,7 @@ if command -v docker >/dev/null 2>&1; then
  test -z "$bad"
 fi"#,
             ])
-            .context("Servizi del CT non sani")?;
+            .context(tr("CT services are unhealthy", "Servizi del CT non sani"))?;
         }
     }
     Ok(())
@@ -148,15 +170,22 @@ pub fn inspect(sys: &System, item: &Item, refresh: bool, ex: &Exclusions) -> Res
         .lines()
         .last()
         .and_then(|s| s.split_whitespace().nth(3))
-        .context("Spazio libero sconosciuto")?
+        .context(tr("Unknown free space", "Spazio libero sconosciuto"))?
         .parse::<u64>()?;
-    ensure!(free >= 524288, "Meno di 512 MiB liberi sulla root");
-    let (detail, proof, changed) = if matches!(item.kind, Kind::Compose(..)) {
+    ensure!(
+        free >= 524288,
+        tr(
+            "Less than 512 MiB free on root filesystem",
+            "Meno di 512 MiB liberi sulla root"
+        )
+    );
+    let (detail, detail_it, proof, changed) = if matches!(item.kind, Kind::Compose(..)) {
         compose::check(sys, item)?
     } else {
         let packages = if alpine(item) {
             if refresh {
-                read(&["apk", "update"]).context("Aggiornamento indici APK")?;
+                read(&["apk", "update"])
+                    .context(tr("Refreshing APK indexes", "Aggiornamento indici APK"))?;
             }
             simulate_apk(&read(&[
                 "apk",
@@ -168,9 +197,9 @@ pub fn inspect(sys: &System, item: &Item, refresh: bool, ex: &Exclusions) -> Res
         } else {
             if refresh {
                 read(&["apt-get", "-o", "APT::Update::Error-Mode=any", "update"])
-                    .context("Aggiornamento indici APT")?;
+                    .context(tr("Refreshing APT indexes", "Aggiornamento indici APT"))?;
             }
-            read(&["sh","-ec","for i in /var/lib/apt/lists/*_Packages*; do [ ! -s \"$i\" ] || exit 0; done; exit 1"]).context("Indici APT assenti, usare la preparazione con aggiornamento indici")?;
+            read(&["sh","-ec","for i in /var/lib/apt/lists/*_Packages*; do [ ! -s \"$i\" ] || exit 0; done; exit 1"]).context(tr("APT indexes missing; prepare with index refresh", "Indici APT assenti, usare la preparazione con aggiornamento indici"))?;
             simulate_apt(
                 &read(&["apt-get", "-s", "--no-remove", "dist-upgrade"])?,
                 item.ct.is_none(),
@@ -180,20 +209,30 @@ pub fn inspect(sys: &System, item: &Item, refresh: bool, ex: &Exclusions) -> Res
         let kernel = packages
             .iter()
             .any(|p| p.starts_with("proxmox-kernel") || p.starts_with("linux-image"));
-        let mut detail = format!("{n} pacchetti");
+        let mut detail = format!("{n} packages");
+        let mut detail_it = format!("{n} pacchetti");
         if kernel {
-            detail.push_str(" · kernel, verificare riavvio")
+            detail.push_str(" · kernel, review reboot");
+            detail_it.push_str(" · kernel, verificare riavvio");
         }
         if n > 0 {
             detail.push_str(" · ");
             detail.push_str(&packages.join(", "));
+            detail_it.push_str(" · ");
+            detail_it.push_str(&packages.join(", "));
         }
-        (clean(&detail), packages.join("\n"), n > 0)
+        (
+            clean(&detail),
+            clean(&detail_it),
+            packages.join("\n"),
+            n > 0,
+        )
     };
     Ok(Step {
         node: item.node.clone(),
         key: item.key(),
         detail,
+        detail_it,
         proof,
         changed,
     })
@@ -214,36 +253,56 @@ pub fn plan(
         .collect::<Vec<_>>();
     ensure!(
         !items.is_empty() && items.len() == selected.len(),
-        "Selezione vuota o non aggiornata"
+        tr(
+            "Empty or stale selection",
+            "Selezione vuota o non aggiornata"
+        )
     );
     items.sort_by_key(|i| i.priority(&inv.sys.local));
     let mut steps = Vec::new();
     for item in items {
         ensure!(
             !item.excluded(ex) && item.problem.is_none(),
-            "{} non disponibile",
-            item.key()
+            lf!("{} unavailable", "{} non disponibile", item.key())
         );
         progress(item.key());
         let step = if demo {
-            let (detail, changed) = match item.kind {
+            let (detail, detail_it, changed) = match item.kind {
                 Kind::Host => (
+                    "3 packages · pve-manager, pve-docs, libpve-common-perl",
                     "3 pacchetti · pve-manager, pve-docs, libpve-common-perl",
                     true,
                 ),
-                Kind::Guest(_) => ("2 pacchetti · curl, libcurl4", true),
-                Kind::Compose(..) if item.name.ends_with("cache") => ("Immagine attuale", false),
-                Kind::Compose(..) => ("Nuova immagine · verifica healthcheck", true),
+                Kind::Guest(_) => (
+                    "2 packages · curl, libcurl4",
+                    "2 pacchetti · curl, libcurl4",
+                    true,
+                ),
+                Kind::Compose(..) if item.name.ends_with("cache") => {
+                    ("Current image", "Immagine attuale", false)
+                }
+                Kind::Compose(..) => (
+                    "New image · health check",
+                    "Nuova immagine · verifica healthcheck",
+                    true,
+                ),
             };
             Step {
                 key: item.key(),
                 node: item.node.clone(),
                 changed,
                 detail: detail.into(),
+                detail_it: detail_it.into(),
                 proof: String::new(),
             }
         } else {
-            ensure!(storage::load()? == *ex, "Esclusioni modificate, riavviare");
+            ensure!(
+                storage::load()? == *ex,
+                tr(
+                    "Exclusions changed; restart",
+                    "Esclusioni modificate, riavviare"
+                )
+            );
             inspect(&inv.sys, item, refresh, ex).with_context(|| item.key())?
         };
         steps.push(step);
@@ -255,7 +314,10 @@ pub fn apply(sys: &System, item: &Item, fingerprint: &str) -> Result<String> {
     let step = inspect(sys, item, false, &storage::load()?)?;
     ensure!(
         step.changed && step.fingerprint() == fingerprint,
-        "Piano cambiato, preparare un nuovo riepilogo"
+        tr(
+            "Plan changed; prepare a new review",
+            "Piano cambiato, preparare un nuovo riepilogo"
+        )
     );
     let guard = || inventory::guard(sys, item, &storage::load()?);
     let containers = || -> Result<BTreeSet<String>> {
@@ -299,10 +361,13 @@ pub fn apply(sys: &System, item: &Item, fingerprint: &str) -> Result<String> {
         }
     }
     guard()?;
-    health(sys, item).context("Controllo finale fallito")?;
+    health(sys, item).context(tr("Final check failed", "Controllo finale fallito"))?;
     ensure!(
         before.is_subset(&containers()?),
-        "Un container Docker precedentemente attivo non è più in esecuzione"
+        tr(
+            "A previously running Docker container is no longer running",
+            "Un container Docker precedentemente attivo non è più in esecuzione"
+        )
     );
     if !matches!(item.kind, Kind::Compose(..)) {
         let flag = sys.read(
@@ -315,10 +380,14 @@ pub fn apply(sys: &System, item: &Item, fingerprint: &str) -> Result<String> {
             ],
         )?;
         if flag.trim() == "reboot" || step.detail.contains("kernel,") {
-            return Ok("Verificare il riavvio manuale".into());
+            return Ok(tr(
+                "Review manual reboot requirement",
+                "Verificare il riavvio manuale",
+            )
+            .into());
         }
     }
-    Ok("Verificato".into())
+    Ok(tr("Verified", "Verificato").into())
 }
 
 pub fn demo() -> Inventory {
@@ -372,6 +441,26 @@ pub fn demo() -> Inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn language_does_not_change_approved_plan() {
+        use crate::locale::{self, Language};
+        let inv = demo();
+        let ex = Exclusions::new();
+        let selected = inv.items.iter().map(Item::key).collect();
+        locale::set(Language::English);
+        let en = plan(&inv, &selected, &ex, false, true, drop).unwrap();
+        assert!(en.iter().any(|s| s.line().contains("packages")));
+        locale::set(Language::Italian);
+        let it = plan(&inv, &selected, &ex, false, true, drop).unwrap();
+        assert!(it.iter().any(|s| s.line().contains("pacchetti")));
+        assert!(
+            en.iter()
+                .zip(&it)
+                .all(|(a, b)| a.fingerprint() == b.fingerprint())
+        );
+        locale::set(Language::English);
+    }
+
     #[test]
     fn apt_parser() {
         let out = "1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\nInst pve-manager [9.1] (9.2 repo [amd64])";
