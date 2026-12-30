@@ -1,0 +1,330 @@
+use crate::{
+    inventory::{Item, Kind},
+    system::{System, json, safe_name},
+};
+use anyhow::{Context, Result, bail, ensure};
+
+// Only inspect containers with Compose labels. Empty output means Docker is
+// absent or there are no Compose projects. A failed daemon is a distinct error.
+const INSPECT: &str = r#"set -eu
+command -v docker >/dev/null 2>&1 || exit 0
+ids=$(docker ps -aq --filter label=com.docker.compose.project)
+[ -n "$ids" ] || exit 0
+docker inspect --type container --format '{{json .Config.Labels}} {{json .State.Status}} {{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}} {{json .Config.Image}} {{json .Image}} {{json .Id}}' $ids"#;
+
+const LABELS: &str = r#"
+    my ($l,$status,$health,$image,$imageid,$id)=@$j;
+    sub attr {return $_[0]->{"com.docker.compose.".$_[1]}//''}
+    row((map {attr($l,$_)} qw(project service project.working_dir project.config_files config-hash oneoff project.environment_file)),
+        $status,$health,$image,$imageid,$id);
+"#;
+
+#[derive(Clone, Debug)]
+pub struct Container {
+    pub project: String,
+    pub service: String,
+    dir: String,
+    files: String,
+    hash: String,
+    oneoff: bool,
+    env_file: String,
+    status: String,
+    health: String,
+    image: String,
+    image_id: String,
+    id: String,
+}
+
+fn path(s: &str) -> bool {
+    s.starts_with('/') && !s.split('/').any(|p| p == "..") && !s.chars().any(char::is_control)
+}
+fn digest(s: &str) -> bool {
+    s.strip_prefix("sha256:")
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+impl Container {
+    pub fn problem(&self) -> Option<String> {
+        let reason =
+            if self.status != "running" || !matches!(self.health.as_str(), "healthy" | "none") {
+                "Non pronto"
+            } else if self.oneoff {
+                "One-off"
+            } else if self.image.contains('@') {
+                "Digest fissato"
+            } else if !path(&self.dir) || !self.files.split(',').all(path) || self.hash.is_empty() {
+                "Contesto incompleto"
+            } else if !self.env_file.is_empty() && !self.env_file.split(',').all(path) {
+                "Env non riproducibile"
+            } else {
+                return None;
+            };
+        Some(reason.to_string())
+    }
+    fn cmd<'a>(&'a self, args: &[&'a str]) -> Vec<&'a str> {
+        let mut v = vec![
+            "docker",
+            "compose",
+            "--project-directory",
+            &self.dir,
+            "-p",
+            &self.project,
+        ];
+        for f in self.files.split(',') {
+            v.extend(["-f", f])
+        }
+        if !self.env_file.is_empty() {
+            for f in self.env_file.split(',') {
+                v.extend(["--env-file", f])
+            }
+        }
+        v.extend(args);
+        v
+    }
+}
+
+// Decode a small sequence of JSON values per container, avoiding arbitrary
+// delimiters in labels and never serializing a container's environment.
+const DECODE_RECORDS: &str = r#"
+    my $decoder=JSON::PP->new->utf8->allow_nonref;
+    while(my $line=<STDIN>){
+        my @a;
+        for (1..6){$line=~s/^\s+//;my ($v,$n)=$decoder->decode_prefix($line);push @a,$v;substr($line,0,$n,'')}
+        die if $line=~/\S/;
+        push @records,\@a;
+    }
+"#;
+
+fn parse(raw: &str) -> Result<Vec<Container>> {
+    if raw.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let rows = crate::system::json_records(raw, DECODE_RECORDS, LABELS)?;
+    rows.lines()
+        .map(|line| {
+            let v = line.split('\t').collect::<Vec<_>>();
+            ensure!(
+                v.len() == 12 && safe_name(v[0]) && safe_name(v[1]) && digest(v[10]),
+                "Etichette Docker non valide"
+            );
+            Ok(Container {
+                project: v[0].into(),
+                service: v[1].into(),
+                dir: v[2].into(),
+                files: v[3].into(),
+                hash: v[4].into(),
+                oneoff: v[5].eq_ignore_ascii_case("true"),
+                env_file: v[6].into(),
+                status: v[7].into(),
+                health: v[8].into(),
+                image: v[9].into(),
+                image_id: v[10].into(),
+                id: v[11].into(),
+            })
+        })
+        .collect()
+}
+
+pub fn list(sys: &System, item: &Item) -> Result<Vec<Container>> {
+    ensure!(item.ct.is_some(), "Docker solo negli LXC");
+    parse(&sys.read(&item.node, item.ct, &["sh", "-c", INSPECT])?)
+}
+
+fn find(sys: &System, item: &Item) -> Result<Container> {
+    let Kind::Compose(p, s) = &item.kind else {
+        bail!("Servizio mancante")
+    };
+    let mut group = list(sys, item)?
+        .into_iter()
+        .filter(|c| c.project == *p && c.service == *s);
+    let c = group.next().context("Servizio scomparso")?;
+    ensure!(group.next().is_none(), "Servizio con più istanze");
+    if let Some(reason) = c.problem() {
+        bail!("{reason}")
+    }
+    Ok(c)
+}
+
+fn resolved(data: &str, service: &str) -> Result<String> {
+    let s = json(
+        data,
+        r#"
+        my $v=$j->{services}{$ARGV[0]};
+        die if !$v || exists $v->{build} || exists $v->{profiles} || exists $v->{provider};
+        die if ($v->{pull_policy}//'') eq 'never';
+        row($v->{image});"#,
+        &[service],
+    )
+    .context("Servizio non supportato (build, profilo, pull_policy o immagine)")?;
+    Ok(s.trim().to_owned())
+}
+
+fn check_config(sys: &System, item: &Item, c: &Container) -> Result<()> {
+    let run = |args: &[&str]| sys.read(&item.node, item.ct, &c.cmd(args));
+    run(&["config", "--quiet"]).context("Validazione Compose")?;
+    let hash = run(&["config", &format!("--hash={}", c.service)])?;
+    ensure!(
+        hash.lines().any(|line| line
+            .split_whitespace()
+            .eq([c.service.as_str(), c.hash.as_str()])),
+        "Hash Compose diverso dal container in esecuzione"
+    );
+    let config = run(&["config", "--format", "json", &c.service])?;
+    ensure!(
+        resolved(&config, &c.service)? == c.image,
+        "Immagine diversa dalla configurazione attiva"
+    );
+    Ok(())
+}
+
+fn matches_image(sys: &System, item: &Item, reference: &str, expected: &str) -> Result<bool> {
+    let ids = sys.read(
+        &item.node,
+        item.ct,
+        &[
+            "docker",
+            "image",
+            "inspect",
+            "--format",
+            "{{range .RepoDigests}}{{println .}}{{end}}",
+            reference,
+        ],
+    )?;
+    Ok(ids
+        .lines()
+        .any(|v| v.rsplit_once('@').is_some_and(|(_, d)| d == expected)))
+}
+
+pub fn check(sys: &System, item: &Item) -> Result<(String, String, bool)> {
+    let c = find(sys, item)?;
+    check_config(sys, item, &c)?;
+    let config = sys.read(
+        &item.node,
+        item.ct,
+        &c.cmd(&[
+            "config",
+            "--format",
+            "json",
+            "--resolve-image-digests",
+            &c.service,
+        ]),
+    )?;
+    let image = resolved(&config, &c.service)?;
+    let (_, expected) = image
+        .rsplit_once('@')
+        .context("Registry senza digest verificabile")?;
+    ensure!(digest(expected), "Digest non valido");
+    let changed = !matches_image(sys, item, &c.image_id, expected)?;
+    let detail = format!(
+        "{} · {} · {}",
+        c.image,
+        &expected[..19],
+        if c.health == "none" {
+            "verifica stato running"
+        } else {
+            "healthcheck"
+        }
+    );
+    Ok((
+        detail,
+        format!("{} {} {} {}", expected, c.id, c.hash, c.image),
+        changed,
+    ))
+}
+
+pub fn update(
+    sys: &System,
+    item: &Item,
+    proof: &str,
+    guard: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let c = find(sys, item)?;
+    let expected = proof.split_whitespace().next().context("Digest mancante")?;
+    ensure!(
+        proof == format!("{} {} {} {}", expected, c.id, c.hash, c.image) && digest(expected),
+        "Servizio modificato"
+    );
+    sys.apply(
+        &item.node,
+        item.ct,
+        &c.cmd(&["pull", "--policy", "always", &c.service]),
+    )
+    .context("Pull")?;
+    ensure!(
+        matches_image(sys, item, &c.image, expected)?,
+        "Digest diverso dal piano, nessuna ricreazione"
+    );
+    guard()?;
+    ensure!(
+        find(sys, item)?.id == c.id,
+        "Il container è cambiato durante il pull"
+    );
+    check_config(sys, item, &c)?;
+    sys.apply(
+        &item.node,
+        item.ct,
+        &c.cmd(&[
+            "up",
+            "-d",
+            "--no-deps",
+            "--no-build",
+            "--pull",
+            "never",
+            "--wait",
+            "--wait-timeout",
+            "120",
+            &c.service,
+        ]),
+    )
+    .context("Ricreazione o healthcheck Compose")?;
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let after = find(sys, item)?;
+    ensure!(
+        matches_image(sys, item, &after.image_id, expected)? && after.hash == c.hash,
+        "Verifica immagine o configurazione fallita"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn labels_and_pins() {
+        let text = format!(
+            r#"{{"com.docker.compose.project":"web","com.docker.compose.service":"app","com.docker.compose.project.working_dir":"/srv/my app","com.docker.compose.project.config_files":"/srv/my app/a.yml,/b.yml","com.docker.compose.config-hash":"abc"}} "running" "healthy" "my/app:1" "sha256:{}" "id""#,
+            "a".repeat(64)
+        );
+        let c = parse(&text).unwrap().remove(0);
+        assert!(c.problem().is_none());
+        assert_eq!(c.cmd(&["up"]).iter().filter(|s| **s == "-f").count(), 2);
+        for bad in ["stopped", "unhealthy", "@sha256:"] {
+            let s = text
+                .replace("running", if bad == "stopped" { bad } else { "running" })
+                .replace("healthy", if bad == "unhealthy" { bad } else { "healthy" })
+                .replace(
+                    ":1\"",
+                    if bad.starts_with('@') {
+                        "@sha256:1\""
+                    } else {
+                        ":1\""
+                    },
+                );
+            assert!(parse(&s).unwrap()[0].problem().is_some())
+        }
+    }
+    #[test]
+    fn local_build_blocked() {
+        assert!(
+            resolved(
+                r#"{"services":{"web":{"build":{},"image":"local"}}}"#,
+                "web"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolved(r#"{"services":{"web":{"image":"web:1"}}}"#, "web").unwrap(),
+            "web:1"
+        );
+    }
+}

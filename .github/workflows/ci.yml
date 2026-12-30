@@ -1,0 +1,93 @@
+name: Test, build and release
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the tested version as a GitHub Release (default branch only)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+
+concurrency:
+  group: moxsmith-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check toolchain
+        run: |
+          rustup default stable
+          rustup component add clippy rustfmt
+          perl -MJSON::PP -e 1
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Read and validate version
+        id: version
+        shell: bash
+        run: |
+          version=$(target/release/moxsmith --version | sed -n 's/^moxsmith //p')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+      - name: Build and verify Debian package
+        run: sh packaging/build-deb.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: moxsmith-linux-amd64
+          path: |
+            dist/moxsmith_amd64.deb
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    needs: linux
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: moxsmith-linux-amd64
+          path: dist
+      - name: Publish reviewed build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.linux.outputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          cd dist
+          sha256sum -c SHA256SUMS
+          tag="v$VERSION"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$tag" == "$GITHUB_REF_NAME" ]]
+            flag=(--verify-tag)
+          else
+            # Refuse to publish a manually dispatched build against an existing tag.
+            if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null; then
+              echo "Tag $tag already exists; use a new version."
+              exit 1
+            fi
+            flag=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$tag" moxsmith_amd64.deb SHA256SUMS "${flag[@]}" \
+            --title "Moxsmith $VERSION" --latest \
+            --notes "Experimental build for Proxmox VE 9 (amd64). Test in a disposable environment. Start with moxsmith --demo or moxsmith --dry-run. Live cluster upgrades have not yet been validated there."

@@ -1,0 +1,15 @@
+[package]
+name = "moxsmith"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Agentless terminal maintenance for Proxmox VE, LXC and Compose"
+publish = false
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+ratatui = { version = "0.30.1", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
+crossterm = "0.29"
+sha2 = "0.10"
+libc = "0.2"
