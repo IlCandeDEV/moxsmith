@@ -7,6 +7,7 @@ mod system;
 #[cfg(test)]
 mod testbed;
 mod ui;
+mod update;
 use anyhow::{Result, bail, ensure};
 
 const HELP: &str = "Moxsmith · manutenzione Proxmox VE 9
@@ -15,6 +16,7 @@ const HELP: &str = "Moxsmith · manutenzione Proxmox VE 9
   moxsmith --dry-run            Controlla tutte le risorse idonee con indici locali
   moxsmith --demo --dry-run     Esempio testuale offline
   moxsmith --status [ID]        Leggi il log più recente o un job specifico
+  moxsmith --check-update       Controlla la disponibilità di una nuova versione
   moxsmith --version            Versione";
 
 fn dry_run(demo: bool) -> Result<()> {
@@ -67,7 +69,12 @@ fn main() -> Result<()> {
         }
         ["--demo"] => return ui::start(true),
         ["--demo", "--dry-run"] | ["--dry-run", "--demo"] => return dry_run(true),
-        [] | ["--dry-run"] | ["--status"] | ["--status", _] | ["--worker", _] => {}
+        []
+        | ["--dry-run"]
+        | ["--check-update"]
+        | ["--status"]
+        | ["--status", _]
+        | ["--worker", _] => {}
         _ => bail!("{HELP}"),
     }
     ensure!(
@@ -79,6 +86,15 @@ fn main() -> Result<()> {
     unsafe { std::env::set_var("PATH", "/usr/sbin:/usr/bin:/sbin:/bin") };
     match args.as_slice() {
         [] => ui::start(false),
+        ["--check-update"] => {
+            match update::check()? {
+                Some(version) => {
+                    println!("Disponibile Moxsmith {version} · avvia la TUI per aggiornare")
+                }
+                None => println!("Moxsmith è aggiornato"),
+            }
+            Ok(())
+        }
         ["--dry-run"] => dry_run(false),
         ["--worker", id] => jobs::worker(id.parse()?),
         ["--status", rest @ ..] => {

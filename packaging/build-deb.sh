@@ -32,7 +32,7 @@ Section: admin
 Priority: optional
 Architecture: amd64
 Maintainer: Moxsmith contributors <maintainers@example.invalid>
-Depends: libc6 (>= 2.39), libgcc-s1, perl, openssh-client, coreutils, systemd, apt, pve-manager (>= 9), pve-manager (<< 10)
+Depends: libc6 (>= 2.39), libgcc-s1, perl, curl, ca-certificates, openssh-client, coreutils, systemd, apt, pve-manager (>= 9), pve-manager (<< 10)
 Installed-Size: $(du -sk "$root" | cut -f 1)
 Description: Terminal maintenance manager for Proxmox VE 9
  Review and update Proxmox nodes, LXC guests and Docker Compose services.

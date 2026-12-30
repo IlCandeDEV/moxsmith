@@ -2,7 +2,7 @@
 
 A Rust terminal application for reviewing and applying maintenance on Proxmox VE 9 nodes, Linux containers and Docker Compose services. Run a single binary on one coordinating node. The interface is currently in Italian.
 
-**Experimental 0.1.0.** The offline demo, parsers, command fixtures and UI have local test coverage. Real upgrades, quorum transitions and SSH disconnections still need validation on disposable Proxmox infrastructure. Keep a recoverable backup and access to an independent console. No automated rollback is provided.
+**Experimental 0.2.0.** The offline demo, parsers, command fixtures and UI have local test coverage. Real upgrades, quorum transitions and SSH disconnections still need validation on disposable Proxmox infrastructure. Keep a recoverable backup and access to an independent console. No automated rollback is provided.
 
 [Guida in italiano](GUIDA.md)
 
@@ -39,11 +39,13 @@ sha256sum -c SHA256SUMS &&
 apt install ./moxsmith_amd64.deb
 ```
 
-The checksum checks download integrity. It is not a separate signature or proof of authenticity. Download both files from the trusted repository. Repeat installation with a newer version to upgrade. Use `apt remove moxsmith` to uninstall. Configuration and job logs remain on the coordinator.
+The checksum checks download integrity. It is not a separate signature or proof of authenticity. Download both files from the trusted repository. For versions starting at 0.2.0, the interactive TUI checks the public latest release on startup. If a newer stable version is available, press **U** to download the versioned `.deb` and checksum, verify the SHA-256 digest and package name/version/architecture, and review the APT upgrade. Restart Moxsmith after installation. Press Enter or Esc to skip. The check times out quickly and never prevents access to the cluster; no check is made in demo, dry-run, status or worker modes. `moxsmith --check-update` checks explicitly without installing. The built-in updater requires the official installed Debian package and refuses installation while a maintenance job holds the local lock. It does not update other nodes or guests. GitHub receives only a release lookup (and, on confirmation, asset downloads), not a cluster inventory. The checksum is not an independent signature: trust the repository and release workflow. The updater has not yet been validated against a live Debian package on Proxmox.
+
+Alternatively, repeat the manual installation with a newer version to upgrade, including when upgrading from 0.1.0. Use `apt remove moxsmith` to uninstall. Configuration and job logs remain on the coordinator.
 
 ## Build and deploy from source
 
-Build from this directory on Linux x86-64 compatible with the target. An executable built natively on macOS only supports the demo and help. The included GitHub workflow builds a Linux artifact when run on GitHub Actions.
+Build from this directory on Linux x86-64 compatible with the target. An executable built natively on macOS only supports the demo and help. The included GitHub workflow builds a Linux artifact on GitHub Actions and embeds its repository for release checks. To enable checks in a source build, set `MOXSMITH_RELEASE_REPOSITORY=OWNER/moxsmith` during compilation. Otherwise startup skips the check with a notice.
 
 ```sh
 cargo build --locked --release
@@ -120,7 +122,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-The test-only command recorder covers inventory, dry runs, locked guests, drift, Compose updates and failures. Terminal tests use Ratatui's in-memory backend. No live credentials are needed. The CI workflow builds and smoke-tests a Linux amd64 Debian package and writes a SHA-256 checksum. On a matching version tag (for example `v0.1.0`), or an explicitly requested publish run on the default branch, GitHub Actions creates a release after all tests and packaging succeed. Change the Cargo version and lockfile before publishing the next release. The package's neutral maintainer address is a placeholder for metadata. Use the repository issue tracker for support. Nothing is deployed to a cluster by CI.
+The test-only command recorder covers inventory, dry runs, locked guests, drift, Compose updates and failures. Terminal tests use Ratatui's in-memory backend. No live credentials are needed. The CI workflow builds and smoke-tests a Linux amd64 Debian package and writes a SHA-256 checksum. On a matching version tag (for example `v0.2.0`), or an explicitly requested publish run on the default branch, GitHub Actions creates a release after all tests and packaging succeed. Change the Cargo version and lockfile before publishing the next release. The package's neutral maintainer address is a placeholder for metadata. Use the repository issue tracker for support. Nothing is deployed to a cluster by CI.
 
 ## References
 

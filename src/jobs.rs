@@ -91,14 +91,21 @@ pub fn launch(steps: &[Step]) -> Result<u64> {
     Ok(id)
 }
 
-fn run(id: u64, log: &mut File) -> Result<()> {
+pub fn exclusive_lock() -> Result<File> {
+    storage::private_dir(STATE)?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .mode(0o600)
         .write(true)
         .open(format!("{STATE}/job.lock"))?;
-    lock.try_lock().context("Job già attivo")?;
+    lock.try_lock()
+        .context("Job o aggiornamento Moxsmith già attivo")?;
+    Ok(lock)
+}
+
+fn run(id: u64, log: &mut File) -> Result<()> {
+    let _lock = exclusive_lock()?;
     let path = format!("{STATE}/{id}.plan");
     ensure!(now().abs_diff(id) < 300, "Conferma scaduta");
     let text = fs::read_to_string(&path)?;

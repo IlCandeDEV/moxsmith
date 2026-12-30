@@ -20,6 +20,8 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-24.04
+    env:
+      MOXSMITH_RELEASE_REPOSITORY: ${{ github.repository }}
     outputs:
       version: ${{ steps.version.outputs.value }}
     steps:

@@ -40,6 +40,16 @@ moxsmith --dry-run
 
 Il programma controlla le risorse idonee con gli indici locali e può consultare i registri delle immagini. Non installa pacchetti e non scarica le immagini. Gli indici possono essere vecchi. Se mancano, la simulazione può fermarsi.
 
+## Aggiornamento di Moxsmith
+
+Dalla versione 0.2.0, ogni avvio della TUI reale controlla le release pubbliche del repository configurato in fase di compilazione. Se è disponibile una versione stabile più recente, **U** scarica il pacchetto della versione proposta, verifica checksum e metadati e avvia APT per la revisione dell'aggiornamento. **Invio** o **Esc** permettono di continuare senza aggiornare. Riavvia `moxsmith` dopo l'installazione. Il controllo non blocca l'accesso al cluster se GitHub non è raggiungibile. Non viene eseguito in demo, dry-run, status o worker.
+
+```sh
+moxsmith --check-update
+```
+
+Il controllo esplicito non installa nulla. L'aggiornamento integrato richiede il pacchetto `.deb` ufficiale e nessun job di manutenzione attivo. Il checksum verifica l'integrità dei file, non sostituisce una firma indipendente. La versione 0.1.0 richiede invece l'installazione manuale del nuovo pacchetto. Il percorso di installazione integrato va ancora provato su Proxmox.
+
 ## Selezione e conferma
 
 1. Avvia `moxsmith` nella console web o via SSH. Le frecce muovono il cursore. **Spazio** seleziona la singola riga. Aggiornare un nodo non implica selezionare i suoi LXC.

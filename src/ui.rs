@@ -3,6 +3,7 @@ use crate::{
     inventory::{self, Inventory, Kind},
     jobs,
     storage::{self, Exclusions},
+    update,
 };
 use anyhow::{Result, ensure};
 use crossterm::event::{self, KeyCode, KeyEventKind, KeyModifiers};
@@ -392,7 +393,7 @@ fn review(t: &mut DefaultTerminal, demo: bool, steps: &[Step], dry: bool) -> Res
     }
 }
 
-fn run(t: &mut DefaultTerminal, demo: bool) -> Result<()> {
+fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
     message(
         t,
         demo,
@@ -400,6 +401,7 @@ fn run(t: &mut DefaultTerminal, demo: bool) -> Result<()> {
         "Rilevamento nodi, LXC e servizi Compose…",
     )?;
     let mut p = Picker::new(demo)?;
+    p.notice = notice;
     loop {
         t.draw(|f| p.render(f))?;
         let i = p.focus.selected().unwrap();
@@ -481,9 +483,48 @@ pub fn start(demo: bool) -> Result<()> {
         "Serve un terminale interattivo. Per output testo usare --dry-run"
     );
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, demo);
+    let result = startup(&mut terminal, demo);
     ratatui::restore();
-    result
+    match result? {
+        Some(version) => update::install(version),
+        None => Ok(()),
+    }
+}
+
+fn startup(t: &mut DefaultTerminal, demo: bool) -> Result<Option<update::Version>> {
+    let mut notice = String::new();
+    if !demo {
+        message(t, false, "Moxsmith", "Controllo aggiornamenti…")?;
+        match update::check() {
+            Ok(Some(version)) => {
+                let lines = [format!("Versione installata: {}", env!("CARGO_PKG_VERSION")), format!("Nuova versione: {version}"), String::new(), "Scarica il pacchetto .deb ufficiale, verifica SHA-256 e avvia APT. Nessun aggiornamento del cluster.".into()];
+                let mut off = 0;
+                while event::poll(Duration::ZERO)? {
+                    event::read()?;
+                }
+                loop {
+                    display(
+                        t,
+                        false,
+                        "Aggiornamento Moxsmith disponibile",
+                        &lines,
+                        "U Aggiorna Moxsmith · Invio/Esc Continua · Q Esci",
+                        &mut off,
+                    )?;
+                    match read_key()? {
+                        KeyCode::Char('u' | 'U') => return Ok(Some(version)),
+                        KeyCode::Enter | KeyCode::Esc => break,
+                        KeyCode::Char('q') => return Ok(None),
+                        k => scroll(k, &mut off),
+                    }
+                }
+            }
+            Ok(None) => notice = format!("Moxsmith {} · aggiornato", env!("CARGO_PKG_VERSION")),
+            Err(_) => notice = "Controllo aggiornamenti non disponibile · puoi continuare".into(),
+        }
+    }
+    run(t, demo, notice)?;
+    Ok(None)
 }
 
 #[cfg(test)]
