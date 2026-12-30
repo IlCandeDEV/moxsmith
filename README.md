@@ -8,6 +8,24 @@ Moxsmith is a Rust terminal application for updating Proxmox VE nodes, Linux con
 
 Maintaining a Proxmox cluster often means connecting to multiple nodes and containers, checking package updates and refreshing Docker images one by one. Moxsmith brings those tasks into a single, reviewable workflow, while keeping the administrator in control.
 
+## Install
+
+On **one Proxmox VE 9 (amd64) node**, open a root shell and run this command once a [release](https://github.com/IlCandeDEV/moxsmith/releases) is published:
+
+```sh
+(cd "$(mktemp -d)" && BASE=https://github.com/IlCandeDEV/moxsmith/releases/latest/download && curl -fLO "$BASE/moxsmith_amd64.deb" && curl -fLO "$BASE/SHA256SUMS" && sha256sum -c SHA256SUMS && apt install ./moxsmith_amd64.deb)
+```
+
+Then try the demo, inspect your cluster without installing updates, and open the TUI:
+
+```sh
+moxsmith --demo
+moxsmith --dry-run
+moxsmith
+```
+
+No agents on other nodes or guests. Press **G** for language settings. For requirements, upgrading and uninstalling, see the [installation guide](https://github.com/IlCandeDEV/moxsmith/wiki/Installation).
+
 ## Preview
 
 ![Moxsmith inventory in demo mode](docs/screenshots/inventory-v0.3.0.png)
