@@ -69,6 +69,11 @@ fn output(args: &[&str], input: Option<&str>) -> Result<String> {
             )
         } else if e.contains("Permission denied") {
             tr("permission denied", "permesso negato")
+        } else if e.contains("template parsing error") {
+            tr(
+                "Docker inspect template error",
+                "Errore nel template Docker inspect",
+            )
         } else if e.contains("Could not get lock") {
             tr("package manager busy", "gestore pacchetti occupato")
         } else if e.contains("Packages need to be removed") {

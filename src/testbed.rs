@@ -12,6 +12,7 @@ struct Fixture {
     replaced: bool,
     unwell: bool,
     wrong_digest: bool,
+    mixed_health: bool,
 }
 thread_local! {static LAB:RefCell<Option<Fixture>>=const{RefCell::new(None)};}
 pub fn active() -> bool {
@@ -66,7 +67,26 @@ impl Fixture {
                 "healthy"
             };
             let labels = r#"{"com.docker.compose.project":"web","com.docker.compose.service":"app","com.docker.compose.project.working_dir":"/srv/web","com.docker.compose.project.config_files":"/srv/web/docker-compose.yml","com.docker.compose.config-hash":"abc"}"#;
-            format!(r#"{labels} "running" "{health}" "nginx:stable" "{old}" "container""#)
+            // Reject the old template, as Docker does for a mixed batch.
+            if self.mixed_health
+                && (cmd.contains(".State.Health") || !cmd.contains("{{json .State}}"))
+            {
+                bail!("template parsing error: optional Health key missing");
+            }
+            let app = format!(
+                r#"[{labels},{{"Status":"running","Health":{{"Status":"{health}"}}}},"nginx:stable","{old}","container"]"#
+            );
+            if self.mixed_health {
+                let metrics = labels.replace("\"app\"", "\"metrics\"");
+                let worker = labels.replace("\"app\"", "\"worker\"");
+                format!(
+                    r#"{app}
+[{metrics},{{"Status":"running"}},"nginx:stable","{old}","container2"]
+[{worker},{{"Status":"running","Health":{{"Status":"unhealthy"}}}},"nginx:stable","{old}","container3"]"#
+                )
+            } else {
+                app
+            }
         } else if a.ends_with(&["hostname", "-s"]) {
             "lab-42".into()
         } else if cmd.contains("pct status 301") {
@@ -136,6 +156,26 @@ fn discovery_reports_real_node_and_lxc_progress() {
         Some("LXC not running (state: stopped)")
     );
     assert_eq!(counts, [(0, 3), (1, 3), (2, 3), (3, 3)]);
+    assert!(writes().is_empty());
+}
+
+#[test]
+fn discovery_accepts_mixed_healthcheck_services() {
+    LAB.with(|l| {
+        l.replace(Some(Fixture {
+            mixed_health: true,
+            ..Fixture::default()
+        }))
+    });
+    let inv = inventory::discover(&Exclusions::new()).unwrap();
+    let item = |key| inv.items.iter().find(|i| i.key() == key).unwrap();
+    assert!(item("ct/301").problem.is_none());
+    assert!(item("compose/301/web/app").problem.is_none());
+    assert!(item("compose/301/web/metrics").problem.is_none());
+    assert_eq!(
+        item("compose/301/web/worker").problem.as_deref(),
+        Some("Container health check: unhealthy")
+    );
     assert!(writes().is_empty());
 }
 

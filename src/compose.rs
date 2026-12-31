@@ -7,14 +7,24 @@ use anyhow::{Context, Result, bail, ensure};
 
 // Only inspect containers with Compose labels. Empty output means Docker is
 // absent or there are no Compose projects. A failed daemon is a distinct error.
+// Docker may omit State.Health entirely, and an optional lookup in a Go
+// template can fail for a mixed batch. Decode State as JSON instead.
 const INSPECT: &str = r#"set -eu
 command -v docker >/dev/null 2>&1 || exit 0
 ids=$(docker ps -aq --filter label=com.docker.compose.project)
 [ -n "$ids" ] || exit 0
-docker inspect --type container --format '{{json .Config.Labels}} {{json .State.Status}} {{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}} {{json .Config.Image}} {{json .Image}} {{json .Id}}' $ids"#;
+docker inspect --type container --format '[{{json .Config.Labels}},{{json .State}},{{json .Config.Image}},{{json .Image}},{{json .Id}}]' $ids"#;
 
 const LABELS: &str = r#"
-    my ($l,$status,$health,$image,$imageid,$id)=@$j;
+    my ($l,$state,$image,$imageid,$id)=@$j;
+    die unless ref($l) eq 'HASH' && ref($state) eq 'HASH';
+    my $status=$state->{Status};
+    my $health='none';
+    if (defined $state->{Health}) {
+        die unless ref($state->{Health}) eq 'HASH';
+        $health=$state->{Health}->{Status};
+        die unless defined($health) && !ref($health) && length($health) && $health ne 'none';
+    }
     sub attr {return $_[0]->{"com.docker.compose.".$_[1]}//''}
     row((map {attr($l,$_)} qw(project service project.working_dir project.config_files config-hash oneoff project.environment_file)),
         $status,$health,$image,$imageid,$id);
@@ -119,15 +129,14 @@ impl Container {
     }
 }
 
-// Decode a small sequence of JSON values per container, avoiding arbitrary
-// delimiters in labels and never serializing a container's environment.
+// Each inspect record is one JSON array. State is read only to extract status
+// and the optional health status; no health-check output or other label values
+// are written to logs or returned to the TUI.
 const DECODE_RECORDS: &str = r#"
-    my $decoder=JSON::PP->new->utf8->allow_nonref;
     while(my $line=<STDIN>){
-        my @a;
-        for (1..6){$line=~s/^\s+//;my ($v,$n)=$decoder->decode_prefix($line);push @a,$v;substr($line,0,$n,'')}
-        die if $line=~/\S/;
-        push @records,\@a;
+        my $record=decode_json($line);
+        die unless ref($record) eq 'ARRAY' && @$record==5;
+        push @records,$record;
     }
 "#;
 
@@ -372,7 +381,7 @@ mod tests {
     #[test]
     fn labels_and_pins() {
         let text = format!(
-            r#"{{"com.docker.compose.project":"web","com.docker.compose.service":"app","com.docker.compose.project.working_dir":"/srv/my app","com.docker.compose.project.config_files":"/srv/my app/a.yml,/b.yml","com.docker.compose.config-hash":"abc"}} "running" "healthy" "my/app:1" "sha256:{}" "id""#,
+            r#"[{{"com.docker.compose.project":"web","com.docker.compose.service":"app","com.docker.compose.project.working_dir":"/srv/my app","com.docker.compose.project.config_files":"/srv/my app/a.yml,/b.yml","com.docker.compose.config-hash":"abc"}},{{"Status":"running","Health":{{"Status":"healthy"}}}},"my/app:1","sha256:{}","id"]"#,
             "a".repeat(64)
         );
         let c = parse(&text).unwrap().remove(0);
@@ -393,6 +402,54 @@ mod tests {
             assert!(parse(&s).unwrap()[0].problem().is_some())
         }
     }
+    // A real inspect batch can contain a mix of containers with and without
+    // State.Health. Only present, valid health-check results affect eligibility.
+    fn inspect_record(service: &str, state: &str) -> String {
+        format!(
+            r#"[{{"com.docker.compose.project":"demo","com.docker.compose.service":"{service}","com.docker.compose.project.working_dir":"/srv/demo","com.docker.compose.project.config_files":"/srv/demo/compose.yaml","com.docker.compose.config-hash":"abc"}},{state},"demo:stable","sha256:{}","{service}-id"]"#,
+            "a".repeat(64)
+        )
+    }
+
+    #[test]
+    fn mixed_healthcheck_inventory() {
+        assert!(!INSPECT.contains(".State.Health"));
+        assert!(INSPECT.contains("{{json .State}}"));
+        let batch = [
+            inspect_record("app", r#"{"Status":"running","Health":{"Status":"healthy","Log":[{"Output":"private check output"}]}}"#),
+            inspect_record("metrics", r#"{"Status":"running"}"#),
+            inspect_record("cache", r#"{"Status":"running","Health":null}"#),
+            inspect_record("worker", r#"{"Status":"running","Health":{"Status":"unhealthy"}}"#),
+            inspect_record("stopped", r#"{"Status":"exited"}"#),
+        ].join("\n");
+        let containers = parse(&batch).unwrap();
+        assert_eq!(containers.len(), 5);
+        assert!(containers[..3].iter().all(|c| c.problem().is_none()));
+        assert_eq!(containers[1].health, "none");
+        assert_eq!(containers[2].health, "none");
+        assert_eq!(
+            containers[3].problem().as_deref(),
+            Some("Container health check: unhealthy")
+        );
+        assert_eq!(
+            containers[4].problem().as_deref(),
+            Some("Container not running (state: exited)")
+        );
+        assert!(!format!("{containers:?}").contains("private check output"));
+    }
+
+    #[test]
+    fn malformed_present_health_is_not_treated_as_missing() {
+        for state in [
+            r#"{"Status":"running","Health":{}}"#,
+            r#"{"Status":"running","Health":"healthy"}"#,
+            r#"{"Status":"running","Health":{"Status":null}}"#,
+            r#"{"Status":"running","Health":{"Status":"none"}}"#,
+        ] {
+            assert!(parse(&inspect_record("app", state)).is_err());
+        }
+    }
+
     #[test]
     fn explains_distinct_compose_blockers() {
         let c = Container {
