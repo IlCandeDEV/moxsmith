@@ -7,6 +7,7 @@ mod storage;
 mod system;
 #[cfg(test)]
 mod testbed;
+mod tree;
 mod ui;
 mod update;
 use anyhow::{Result, bail, ensure};

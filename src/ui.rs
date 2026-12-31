@@ -4,7 +4,7 @@ use crate::{
     inventory::{self, Inventory, Item, Kind},
     jobs,
     storage::{self, Exclusions},
-    update,
+    tree, update,
 };
 use anyhow::{Result, ensure};
 use crossterm::event::{self, KeyCode, KeyEventKind, KeyModifiers};
@@ -15,7 +15,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
-use std::{io::IsTerminal, sync::mpsc, thread, time::Duration};
+use std::{collections::BTreeSet, io::IsTerminal, sync::mpsc, thread, time::Duration};
 
 const BLUE: Color = Color::LightCyan;
 const LOW: Color = Color::DarkGray;
@@ -80,6 +80,39 @@ fn back_hints() -> [Hint; 2] {
 }
 
 fn title(f: &mut Frame, label: &str, demo: bool, footer_lines: usize) -> (Rect, Rect) {
+    title_with_action(f, label, demo, footer_lines, None)
+}
+
+fn primary_key(key: &str, label: &str) -> Span<'static> {
+    Span::styled(
+        format!(" [{key}] {label} "),
+        Style::new().fg(Color::Black).bg(ACTION).bold(),
+    )
+}
+
+fn update_action(selected: usize, hidden: usize) -> Line<'static> {
+    let mut note = lf!("{selected} selected", "{selected} selezionate");
+    if hidden > 0 {
+        note.push_str(&lf!(" · {hidden} hidden", " · {hidden} nascoste"));
+    }
+    note.push_str(if selected == 0 {
+        tr(" · choose resources first", " · seleziona prima le risorse")
+    } else {
+        tr(" · review first", " · riepilogo prima")
+    });
+    Line::from(vec![
+        primary_key("U", tr("Update", "Aggiorna")),
+        Span::raw(format!("  {note}")),
+    ])
+}
+
+fn title_with_action(
+    f: &mut Frame,
+    label: &str,
+    demo: bool,
+    footer_lines: usize,
+    action: Option<Line<'_>>,
+) -> (Rect, Rect) {
     // Preserve at least one resource row on short console windows.
     let footer_height =
         (footer_lines.min(u16::MAX as usize) as u16).min(f.area().height.saturating_sub(6));
@@ -100,7 +133,11 @@ fn title(f: &mut Frame, label: &str, demo: bool, footer_lines: usize) -> (Rect, 
         ]),
         header,
     );
-    f.render_widget(Paragraph::new(label).fg(BLUE).bold(), sub);
+    let mut heading = vec![Line::from(label).fg(BLUE).bold()];
+    if let Some(action) = action {
+        heading.push(action);
+    }
+    f.render_widget(Paragraph::new(heading), sub);
     (content, foot)
 }
 
@@ -350,6 +387,7 @@ struct Picker {
     inv: Inventory,
     ex: Exclusions,
     selected: Selection,
+    collapsed: BTreeSet<String>,
     focus: ListState,
     demo: bool,
     notice: String,
@@ -372,15 +410,115 @@ impl Picker {
             inv,
             ex,
             selected: Selection::new(),
+            collapsed: BTreeSet::new(),
             focus: ListState::default().with_selected(Some(0)),
             demo,
             notice: String::new(),
         })
     }
+    fn visible_rows(&self) -> Vec<tree::Row> {
+        tree::rows(&self.inv, &self.collapsed)
+    }
+
+    fn focused_index(&self) -> usize {
+        let rows = self.visible_rows();
+        rows[self
+            .focus
+            .selected()
+            .unwrap_or_default()
+            .min(rows.len() - 1)]
+        .index
+    }
+
+    fn focus_key(&mut self, key: &str) {
+        let rows = self.visible_rows();
+        let mut target = Some(key.to_owned());
+        while let Some(key) = target {
+            if let Some(position) = rows
+                .iter()
+                .position(|row| self.inv.items[row.index].key() == key)
+            {
+                self.focus.select(Some(position));
+                return;
+            }
+            // If a resource migrated under a folded parent, focus the nearest
+            // visible ancestor instead of accidentally selecting another row.
+            target = self
+                .inv
+                .items
+                .iter()
+                .find(|item| item.key() == key)
+                .and_then(tree::parent_key);
+        }
+        self.focus.select(Some(0));
+    }
+
+    fn branch(&mut self, expand: bool) {
+        let rows = self.visible_rows();
+        let position = self
+            .focus
+            .selected()
+            .unwrap_or_default()
+            .min(rows.len() - 1);
+        let row = &rows[position];
+        let key = self.inv.items[row.index].key();
+        if expand {
+            if row.collapsed {
+                self.collapsed.remove(&key);
+            } else if row.has_children {
+                self.focus.select(Some(position + 1));
+            }
+        } else if row.has_children && !row.collapsed {
+            self.collapsed.insert(key);
+        } else if let Some(parent) = row.parent {
+            self.focus
+                .select(rows.iter().position(|r| r.index == parent));
+        }
+    }
+
+    fn adopt_view(&mut self, previous: &Self, keep_selection: bool) {
+        self.collapsed = previous
+            .collapsed
+            .iter()
+            .filter(|key| self.inv.items.iter().any(|i| i.key() == **key))
+            .cloned()
+            .collect();
+        if keep_selection {
+            self.selected = previous
+                .selected
+                .iter()
+                .filter(|key| {
+                    self.inv
+                        .items
+                        .iter()
+                        .any(|i| i.key() == **key && i.problem.is_none() && !i.excluded(&self.ex))
+                })
+                .cloned()
+                .collect();
+        }
+        self.focus_key(&previous.inv.items[previous.focused_index()].key());
+    }
+
+    fn hidden_selected(&self, rows: &[tree::Row]) -> usize {
+        self.selected.len().saturating_sub(
+            rows.iter()
+                .filter(|row| self.selected.contains(&self.inv.items[row.index].key()))
+                .count(),
+        )
+    }
+
     fn render(&mut self, f: &mut Frame) {
+        let visible = self.visible_rows();
+        self.focus.select(Some(
+            self.focus
+                .selected()
+                .unwrap_or_default()
+                .min(visible.len() - 1),
+        ));
         let hints = hint_lines(
             &[
                 ("↑↓", tr("Move", "Muovi"), BLUE),
+                ("←→", tr("Fold/unfold", "Apri/chiudi"), BLUE),
                 ("I", tr("Details", "Dettagli"), BLUE),
                 (tr("Space", "Spazio"), tr("Select", "Seleziona"), ACTION),
                 ("A", tr("All", "Tutti"), ACTION),
@@ -388,18 +526,15 @@ impl Picker {
                 ("X", tr("Toggle exclusion", "Escludi/riattiva"), CAUTION),
                 ("G", tr("Settings", "Impostazioni"), SETTINGS),
                 ("P", "Dry-run", BLUE),
-                (
-                    tr("Enter", "Invio"),
-                    tr("Refresh & review", "Indici+riepilogo"),
-                    ACTION,
-                ),
                 ("R", tr("Reload", "Rileggi"), BLUE),
                 ("Q", tr("Quit", "Esci"), EXIT),
             ],
             f.area().width.saturating_sub(2),
         );
-        let (body, footer) = title(f, &self.inv.status, self.demo, hints.len());
-        let item = &self.inv.items[self.focus.selected().unwrap_or_default()];
+        let action = update_action(self.selected.len(), self.hidden_selected(&visible));
+        let (body, footer) =
+            title_with_action(f, &self.inv.status, self.demo, hints.len(), Some(action));
+        let item = &self.inv.items[visible[self.focus.selected().unwrap_or_default()].index];
         let status = resource_status(item, &self.ex, &self.selected);
         let mut detail_line = vec![Span::styled(
             status.label,
@@ -409,19 +544,11 @@ impl Picker {
             detail_line.push(Span::raw(format!(": {reason}")));
         }
         let info = if self.notice.is_empty() {
-            Line::from(lf!(
-                "{} selected · {} · {}",
-                "{} scelte · {} · {}",
-                self.selected.len(),
-                item.key(),
-                item.label()
-            ))
-            .fg(BLUE)
+            Line::from(format!("{} · {}", item.key(), item.label())).fg(BLUE)
         } else {
             Line::from(self.notice.as_str()).fg(CAUTION).bold()
         };
-        // Reserve a wrapped detail panel so a long blocker is not squeezed
-        // into one line beside the resource ID. I always opens the full text.
+        // Full blocking reason remains available even when list rows are compact.
         let details = Paragraph::new(vec![Line::from(detail_line), info]).wrap(Wrap { trim: true });
         let detail_height = details
             .line_count(body.width)
@@ -431,35 +558,50 @@ impl Picker {
             Layout::vertical([Constraint::Min(1), Constraint::Length(detail_height)]).areas(body);
         let width = area.width as usize;
         let compact = width < 59;
-        // On wide consoles reserve space for the actual reason, rather than
-        // allocating almost the entire row to the resource name.
-        let name_width = if compact {
-            width.saturating_sub(7)
+        let left_width = if compact {
+            width.saturating_sub(2)
         } else {
-            (width / 3).clamp(16, 40)
+            (width * 2 / 5).clamp(25, 48)
         };
-        let rows: Vec<ListItem> = self
-            .inv
-            .items
+        let rows: Vec<ListItem> = visible
             .iter()
-            .map(|item| {
+            .map(|row| {
+                let item = &self.inv.items[row.index];
                 let state = resource_status(item, &self.ex, &self.selected);
-                let indent = match item.kind {
-                    Kind::Host => "",
-                    Kind::Guest(_) => "  ",
-                    Kind::Compose(..) => "    ",
-                };
-                let name = format!("{indent}{}", item.name);
-                let style = if matches!(item.kind, Kind::Host) {
+                let name_style = if matches!(item.kind, Kind::Host) {
                     Style::new().bold()
                 } else {
                     Style::new()
                 };
+                let branch = if row.collapsed {
+                    "▸ "
+                } else if row.has_children {
+                    "▾ "
+                } else {
+                    "  "
+                };
                 let mut line = vec![
+                    Span::styled(row.prefix.as_str(), Style::new().fg(BLUE)),
+                    Span::styled(branch, Style::new().fg(BLUE).bold()),
                     Span::styled(state.mark, Style::new().fg(state.color).bold()),
-                    Span::styled(format!(" {name:<name_width$.name_width$} "), style),
+                    Span::raw(" "),
                 ];
+                let suffix = if row.collapsed {
+                    format!(" (+{})", row.hidden)
+                } else {
+                    String::new()
+                };
+                let name_width = left_width.saturating_sub(
+                    line.iter().map(Span::width).sum::<usize>() + Span::raw(&suffix).width() + 1,
+                );
+                line.push(Span::styled(ellipsize(&item.name, name_width), name_style));
+                if row.collapsed {
+                    line.push(Span::styled(suffix, Style::new().fg(BLUE)));
+                }
                 if !compact {
+                    let padding =
+                        left_width.saturating_sub(line.iter().map(Span::width).sum::<usize>());
+                    line.push(Span::raw(" ".repeat(padding)));
                     line.push(Span::styled(
                         format!("{:<11.11}", item.label()),
                         Style::new().fg(BLUE),
@@ -479,10 +621,13 @@ impl Picker {
                 ListItem::new(Line::from(line))
             })
             .collect();
-        let list = List::new(rows)
-            .highlight_symbol("› ")
-            .highlight_style(Style::new().reversed());
-        f.render_stateful_widget(list, area, &mut self.focus);
+        f.render_stateful_widget(
+            List::new(rows)
+                .highlight_symbol("› ")
+                .highlight_style(Style::new().reversed()),
+            area,
+            &mut self.focus,
+        );
         f.render_widget(details, detail_area);
         f.render_widget(Paragraph::new(hints), footer);
     }
@@ -602,6 +747,11 @@ fn render_job_progress(f: &mut Frame, area: Rect, progress: &jobs::Progress) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
+struct DisplayPanel<'a> {
+    progress: Option<&'a jobs::Progress>,
+    action: Option<Line<'a>>,
+}
+
 fn render_display(
     f: &mut Frame,
     demo: bool,
@@ -611,19 +761,43 @@ fn render_display(
     offset: &mut u16,
     progress: Option<&jobs::Progress>,
 ) {
+    render_panel(
+        f,
+        demo,
+        heading,
+        lines,
+        hints,
+        offset,
+        DisplayPanel {
+            progress,
+            action: None,
+        },
+    );
+}
+
+fn render_panel(
+    f: &mut Frame,
+    demo: bool,
+    heading: &str,
+    lines: &[String],
+    hints: &[Hint],
+    offset: &mut u16,
+    panel: DisplayPanel<'_>,
+) {
     let mut keys = Vec::new();
     if !hints.is_empty() {
         keys.push(("↑↓", tr("Scroll", "Scorri"), BLUE));
         keys.extend_from_slice(hints);
     }
     let mut footer = hint_lines(&keys, f.area().width.saturating_sub(2));
-    let (mut body, foot) = title(
+    let (mut body, foot) = title_with_action(
         f,
         heading,
         demo,
         footer.len() + usize::from(!hints.is_empty()),
+        panel.action,
     );
-    if let Some(progress) = progress {
+    if let Some(progress) = panel.progress {
         let [panel, log] =
             Layout::vertical([Constraint::Length(4), Constraint::Min(1)]).areas(body);
         render_job_progress(f, panel, progress);
@@ -764,6 +938,40 @@ fn follow(t: &mut DefaultTerminal, id: u64) -> Result<()> {
     }
 }
 
+fn review_action(dry: bool, demo: bool, changed: usize) -> Line<'static> {
+    if dry {
+        Line::from(tr(
+            "Preview only · Esc then U to prepare the update",
+            "Solo anteprima · Esc poi U per preparare l'aggiornamento",
+        ))
+        .fg(BLUE)
+        .bold()
+    } else if changed == 0 {
+        Line::from(tr(
+            "No updates found · nothing to install",
+            "Nessun aggiornamento disponibile · nulla da installare",
+        ))
+        .fg(ACTION)
+        .bold()
+    } else {
+        Line::from(vec![
+            primary_key(
+                "S",
+                if demo {
+                    tr("Simulate update", "Simula aggiornamento")
+                } else {
+                    tr("Start update", "Avvia aggiornamento")
+                },
+            ),
+            Span::raw(if demo {
+                tr("  Demo only", "  Solo demo")
+            } else {
+                tr("  Apply reviewed changes", "  Applica modifiche verificate")
+            }),
+        ])
+    }
+}
+
 fn review(t: &mut DefaultTerminal, demo: bool, steps: &[Step], dry: bool) -> Result<bool> {
     let total = steps.iter().filter(|s| s.changed).count();
     let mut lines: Vec<_> = steps.iter().map(Step::line).collect();
@@ -773,7 +981,7 @@ fn review(t: &mut DefaultTerminal, demo: bool, steps: &[Step], dry: bool) -> Res
     let heading = if dry {
         tr("Dry-run · local indexes", "Dry-run · indici locali")
     } else {
-        tr("Review", "Riepilogo")
+        tr("Update review", "Riepilogo aggiornamenti")
     };
     let mut off = 0;
     // Discard input buffered while preparing the plan, before confirmation.
@@ -781,34 +989,28 @@ fn review(t: &mut DefaultTerminal, demo: bool, steps: &[Step], dry: bool) -> Res
         event::read()?;
     }
     loop {
-        let prompt = if !can_apply {
-            back_hints().to_vec()
-        } else if demo {
-            vec![
-                ("S", tr("Simulate", "Simula"), ACTION),
-                ("E", tr("Test failure", "Prova errore"), CAUTION),
-                ("Esc", tr("Back", "Indietro"), BLUE),
-                ("Q", tr("Quit", "Esci"), EXIT),
-            ]
-        } else {
-            vec![
-                ("S", tr("Confirm and run", "Conferma ed esegui"), ACTION),
-                ("Esc", tr("Back", "Indietro"), BLUE),
-                ("Q", tr("Quit", "Esci"), EXIT),
-            ]
-        };
-        display(
-            t,
-            demo,
-            &lf!(
-                "{heading} · {total} changes",
-                "{heading} · {total} modifiche"
-            ),
-            &lines,
-            &prompt,
-            &mut off,
-            None,
-        )?;
+        let mut prompt = back_hints().to_vec();
+        if can_apply && demo {
+            prompt.insert(0, ("E", tr("Test failure", "Prova errore"), CAUTION));
+        }
+        let title = lf!(
+            "{heading} · {total} changes",
+            "{heading} · {total} modifiche"
+        );
+        t.draw(|f| {
+            render_panel(
+                f,
+                demo,
+                &title,
+                &lines,
+                &prompt,
+                &mut off,
+                DisplayPanel {
+                    progress: None,
+                    action: Some(review_action(dry, demo, total)),
+                },
+            )
+        })?;
         let k = read_key()?;
         match k {
             KeyCode::Esc => return Ok(false),
@@ -977,16 +1179,26 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
     p.notice = notice;
     loop {
         t.draw(|f| p.render(f))?;
-        let i = p.focus.selected().unwrap();
+        let visible = p.visible_rows();
+        let position = p
+            .focus
+            .selected()
+            .unwrap_or_default()
+            .min(visible.len() - 1);
+        let i = visible[position].index;
         let item = &p.inv.items[i];
         let k = read_key()?;
         p.notice.clear();
         match k {
             KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-            KeyCode::Up | KeyCode::Char('k') => p.focus.select(Some(i.saturating_sub(1))),
+            KeyCode::Up | KeyCode::Char('k') => p.focus.select(Some(position.saturating_sub(1))),
             KeyCode::Down | KeyCode::Char('j') => {
-                p.focus.select(Some((i + 1).min(p.inv.items.len() - 1)))
+                p.focus.select(Some((position + 1).min(visible.len() - 1)))
             }
+            KeyCode::Left => p.branch(false),
+            KeyCode::Right => p.branch(true),
+            KeyCode::Home => p.focus.select(Some(0)),
+            KeyCode::End => p.focus.select(Some(visible.len() - 1)),
             KeyCode::Char('i') => {
                 if inspect_resource(t, &p, i)? {
                     return Ok(());
@@ -1006,28 +1218,9 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
                     } else {
                         // Re-read human-readable discovery reasons in the new language.
                         // Keep only selections that remain eligible; never alter a confirmed plan.
-                        let key = p.inv.items[i].key();
                         match load_picker(t, false) {
                             Ok(mut next) => {
-                                next.selected = p
-                                    .selected
-                                    .iter()
-                                    .filter(|k| {
-                                        next.inv.items.iter().any(|r| {
-                                            r.key() == **k
-                                                && r.problem.is_none()
-                                                && !r.excluded(&next.ex)
-                                        })
-                                    })
-                                    .cloned()
-                                    .collect();
-                                next.focus.select(Some(
-                                    next.inv
-                                        .items
-                                        .iter()
-                                        .position(|r| r.key() == key)
-                                        .unwrap_or_default(),
-                                ));
+                                next.adopt_view(&p, true);
                                 p = next;
                             }
                             Err(e) => {
@@ -1052,8 +1245,13 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
                 }
             }
             KeyCode::Char('r' | 'R') => {
-                if !demo {
-                    p = load_picker(t, false)?;
+                if demo {
+                    p.inv = engine::demo();
+                    p.selected.clear();
+                } else {
+                    let mut next = load_picker(t, false)?;
+                    next.adopt_view(&p, false);
+                    p = next;
                 }
             }
             KeyCode::Char(' ') if item.problem.is_none() && !item.excluded(&p.ex) => {
@@ -1068,7 +1266,7 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
                     return Ok(());
                 }
             }
-            KeyCode::Enter | KeyCode::Char('p' | 'P') => {
+            KeyCode::Enter | KeyCode::Char('u' | 'p') => {
                 if p.selected.is_empty() {
                     p.notice = tr(
                         "Select at least one resource",
@@ -1077,7 +1275,7 @@ fn run(t: &mut DefaultTerminal, demo: bool, notice: String) -> Result<()> {
                     .into();
                     continue;
                 }
-                let dry = k != KeyCode::Enter;
+                let dry = k == KeyCode::Char('p');
                 let result = busy(
                     t,
                     demo,
@@ -1287,6 +1485,81 @@ mod tests {
     }
 
     #[test]
+    fn tree_focus_and_hidden_selections() {
+        let mut p = Picker::new(true, |_, _| {}).unwrap();
+        p.select(false);
+        let all_selected = p.selected.clone();
+        let original = p.visible_rows().len();
+        p.branch(false); // close the first node
+        let rows = p.visible_rows();
+        assert_eq!(rows.len(), original - 4);
+        assert_eq!(p.focused_index(), 0);
+        assert_eq!(p.selected, all_selected); // folding is visual only
+        assert_eq!(p.hidden_selected(&rows), 3);
+        assert!(
+            update_action(p.selected.len(), p.hidden_selected(&rows))
+                .to_string()
+                .contains("3 hidden")
+        );
+        p.branch(true); // reopen first node
+        assert_eq!(p.visible_rows().len(), original);
+        p.branch(true); // first child
+        assert_eq!(p.inv.items[p.focused_index()].key(), "ct/501");
+        p.branch(false); // close this LXC
+        assert_eq!(p.hidden_selected(&p.visible_rows()), 2);
+        p.branch(false); // move back to parent
+        assert_eq!(p.inv.items[p.focused_index()].key(), "node/node-alpha");
+        p.focus_key("compose/501/webstack/frontend"); // nearest visible ancestor
+        assert_eq!(p.inv.items[p.focused_index()].key(), "ct/501");
+        let mut t = Terminal::new(TestBackend::new(108, 24)).unwrap();
+        t.draw(|f| p.render(f)).unwrap();
+        let text = t
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(
+            text.contains("▸") && text.contains("(+2)") && text.contains("2 hidden"),
+            "{text}"
+        );
+        assert!(!text.contains("webstack/frontend"));
+        assert!(text.contains("[U] Update"));
+        let mut next = Picker::new(true, |_, _| {}).unwrap();
+        next.adopt_view(&p, true);
+        assert_eq!(next.collapsed, p.collapsed);
+        assert_eq!(next.selected, p.selected);
+        assert_eq!(next.inv.items[next.focused_index()].key(), "ct/501");
+    }
+
+    #[test]
+    fn update_and_confirmation_actions_are_explicit() {
+        for language in [Language::English, Language::Italian] {
+            locale::set(language);
+            let mut p = Picker::new(true, |_, _| {}).unwrap();
+            let mut t = Terminal::new(TestBackend::new(42, 12)).unwrap();
+            t.draw(|f| p.render(f)).unwrap();
+            let text = t
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(text.contains(tr("[U] Update", "[U] Aggiorna")));
+            assert!(
+                review_action(false, false, 1)
+                    .to_string()
+                    .contains(tr("[S] Start update", "[S] Avvia aggiornamento"))
+            );
+            assert!(!review_action(false, false, 0).to_string().contains("[S]"));
+            assert!(!review_action(true, false, 1).to_string().contains("[S]"));
+        }
+        locale::set(Language::English);
+    }
+
+    #[test]
     fn blocked_reason_visible_and_full_details_available() {
         for language in [Language::English, Language::Italian] {
             locale::set(language);
@@ -1297,7 +1570,7 @@ mod tests {
                 .iter()
                 .position(|i| i.key() == "compose/503/sample-app/worker")
                 .unwrap();
-            p.focus.select(Some(index));
+            p.focus_key("compose/503/sample-app/worker");
             p.select(false);
             let item = &p.inv.items[index];
             assert!(!p.selected.contains(&item.key()));

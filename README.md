@@ -24,21 +24,21 @@ moxsmith --dry-run
 moxsmith
 ```
 
-No agents on other nodes or guests. Press **I** to inspect a resource and its blocking reason, or **G** for language settings. For requirements, upgrading and uninstalling, see the [installation guide](https://github.com/IlCandeDEV/moxsmith/wiki/Installation).
+Use **←/→** to fold or unfold branches and **Space** to select resources. Press **U** to prepare updates, then **S** to confirm the reviewed plan. Press **I** for resource details or **G** for language settings. For requirements, upgrading and uninstalling, see the [installation guide](https://github.com/IlCandeDEV/moxsmith/wiki/Installation).
 
 ## Preview
 
-![Moxsmith inventory in demo mode](docs/screenshots/inventory-v0.4.1.png)
+![Moxsmith inventory in demo mode](docs/screenshots/inventory-v0.5.0.png)
 
-*Cluster inventory, resource selection and blocking reasons · Demo*
+*Expandable cluster tree, resource selection and blocking reasons · Demo*
 
-![Moxsmith job progress in demo mode](docs/screenshots/progress-v0.4.1.png)
+![Moxsmith update review in demo mode](docs/screenshots/review-v0.5.0.png)
 
-*Live resource-level progress and status · Demo*
+*Reviewed changes and explicit confirmation · Demo*
 
 ## Features
 
-- Discover Proxmox nodes, LXC guests and running Docker Compose services.
+- Discover Proxmox nodes, LXC guests and running Docker Compose services in an expandable tree.
 - Update Debian, Ubuntu and Alpine guests using their native package manager.
 - Select resources individually, exclude services and review changes before execution.
 - Follow resource-level progress, with high-contrast keyboard shortcuts and maintenance logs.
